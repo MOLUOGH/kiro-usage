@@ -22,12 +22,13 @@ An unofficial local usage & quota dashboard for Kiro IDE (formerly Toys for Kiro
 
 ## Features
 
-- **Status bar**: context usage of the current session (highlights yellow at ≥ 75% and red at ≥ 90%) paired with a configurable metric (`session` credits, `today` credits, or `cycle` quota %). Hover for turns, requests, tool calls, credits (including subagents and auxiliary calls), estimated tokens, time to first token, model and tool time, visible output speed, today and cycle totals, plus quick links to **Dashboard · Export · Settings**.
-- **Overview**: requests, estimated tokens, credits and their USD equivalent; a usage heatmap (cells from 5 minutes to 1 day, chosen to fit the time range); a model health timeline; usage by model.
-- **Requests**: every request, filterable by model, session and status, with context usage, time to first token, duration, error type, retries and fallbacks.
-- **Sessions**: a session list with search (title, workspace, model), current-workspace filter, and full statistics for any session.
+- **Dual status bar with inline SVG cards**: defaults to two side-by-side status bar items (`split`, or `compact` single item): **Context** on the left (highlights yellow at ≥ 75% and red at ≥ 90%, hovering pops up a multi-segment color breakdown bar, category tokens/%, compaction count, and subagent list) and **Speed & usage** on the right (`tok/s` paired with `session` credits, `today` credits, or `cycle` quota %, hovering pops up session stats and a 14-request **Recent throughput** curve), plus quick links to **Dashboard | Export | Settings**.
+- **Overview**: requests, estimated tokens, credits and their USD equivalent; a usage heatmap across 9 ranges (`cycle`, `today`, `yesterday`, `24h`, `week`, `7d`, `month`, `30d`, `all`); a model health & speed timeline; usage distribution donuts; and top tool calls.
+- **Requests**: every request, filterable by model, session and status, with context usage, time to first token, duration, speed, error type, retries, fallbacks, compaction badges, and one-click diagnostic copy.
+- **Sessions**: a session list with search (title, workspace, model), current-workspace filter, and a rich two-column telemetry view (interactive Context breakdown bar, Recent throughput spline, P95 TTFT, auto-approval count, linked **Subagents** with de-duplicated combined totals, and top tools).
 - **Quota**: plan, used and limit for this cycle, daily pace and end-of-cycle projection, bonus credits, reset time, and daily credits on this machine.
-- **Data export**: export requests, sessions, or daily credits to CSV (UTF-8 BOM for Excel), or export a full JSON usage report.
+- **Data export & formatting**: export requests, sessions, or daily credits to CSV (UTF-8 BOM for Excel) or a full JSON report; switch offline between `K/M/B` and `万/亿` token units.
+- **Built-in Settings & chat input bar overlay**: configure everything inside the dashboard's categorized **Settings** tab; injects a live `tok/s` pill and Context breakdown popover into Kiro's chat composer by default via local CDP (can be toggled off anytime).
 - **Privacy switch**: keep statistics in memory only, with nothing written to disk.
 - **Chinese and English UI**: follows Kiro's display language by default; can be set explicitly.
 - Imports sessions in the pre-1.0 Kiro format.
@@ -116,13 +117,16 @@ Click the gear icon at the top right of the dashboard (or on the editor tab titl
 | `toysForKiro.contextWindowTokens` | 1000000 | Context window used to turn usage percentages into tokens |
 | `toysForKiro.modelContextWindows` | `{}` | Per-model context windows |
 | `toysForKiro.creditPriceUsd` | 0 | USD per credit; 0 uses the overage rate |
+| `toysForKiro.tokenUnit` | compact | Token unit style: `compact` (`K/M/B`) or `zh` (`万/亿`) |
 | `toysForKiro.importLegacySessions` | true | Import and show pre-1.0 sessions |
 | `toysForKiro.storage.mode` | disk | `disk` keeps the index; `memory` keeps statistics in memory only |
 | `toysForKiro.storage.retentionDays` | 0 | Days to keep latency and error records; 0 keeps them forever |
 | `toysForKiro.statusBar.enabled` | true | Show the status bar item |
+| `toysForKiro.statusBar.layout` | split | Status bar layout: `split` (separate Context & Speed items) or `compact` (merged) |
 | `toysForKiro.statusBar.mode` | session | Status bar metric: `session` credits, `today` credits, or `cycle` quota % |
+| `toysForKiro.experimental.chatOverlay` | true | Experimental (enabled by default): inject live `tok/s` pill & Context popover into Kiro's chat input bar via local CDP |
 | `toysForKiro.refreshIntervalSeconds` | 5 | Seconds between scans |
-| `toysForKiro.defaultRange` | cycle | Default time range of the dashboard |
+| `toysForKiro.defaultRange` | cycle | Default time range (`cycle`, `today`, `yesterday`, `24h`, `week`, `7d`, `month`, `30d`, `all`) |
 
 Command and setting names follow Kiro's display language. `toysForKiro.language` controls the dashboard, the status bar and dialogs.
 

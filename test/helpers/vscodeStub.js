@@ -23,6 +23,9 @@ function createStub() {
     static file(p) {
       return new Uri(p);
     }
+    static parse(u) {
+      return new Uri(u);
+    }
     static joinPath(base, ...parts) {
       return new Uri(path.join(base.fsPath, ...parts));
     }
@@ -91,6 +94,7 @@ function createStub() {
     MarkdownString,
     ThemeColor,
     StatusBarAlignment: { Left: 1, Right: 2 },
+    ConfigurationTarget: { Global: 1 },
     ViewColumn: { Active: -1 },
     ProgressLocation: { Window: 10, Notification: 15 },
     window: {
@@ -128,10 +132,29 @@ function createStub() {
       },
       withProgress: async (_o, fn) => fn({ report() {} }),
     },
-    env: { language: 'zh-cn' },
+    env: {
+      language: 'zh-cn',
+      openExternal: async (u) => {
+        stub.openedUrls = stub.openedUrls || [];
+        stub.openedUrls.push(String(u.fsPath || u));
+        return true;
+      },
+      clipboard: {
+        writeText: async (s) => {
+          stub.copied = String(s);
+        },
+      },
+    },
     workspace: {
       workspaceFolders: [],
-      getConfiguration: () => ({ get: (k, d) => (k in config ? config[k] : d) }),
+      getConfiguration: () => ({
+        get: (k, d) => (k in config ? config[k] : d),
+        update: async (k, v) => {
+          if (v === undefined) delete config[k];
+          else config[k] = v;
+          for (const fn of listeners.config) await fn({ affectsConfiguration: () => true });
+        },
+      }),
       onDidChangeConfiguration: (fn) => {
         listeners.config.push(fn);
         return disposable();
@@ -150,7 +173,7 @@ function createStub() {
       },
     },
   };
-  const stub = { vscode, commands, executed, statusItems, panels, config, answers, messages, allowErrors: false };
+  const stub = { vscode, commands, executed, statusItems, panels, config, answers, messages, copied: '', allowErrors: false };
   return stub;
 }
 

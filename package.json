@@ -2,7 +2,7 @@
   "name": "toys-for-kiro",
   "displayName": "Kiro Usage",
   "description": "Credits, quota & context usage stats. Local token, latency & cost dashboard for Kiro IDE (unofficial, offline). Kiro 用量、额度与上下文统计面板。",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "publisher": "moluogh",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -33,6 +33,9 @@
     "quota",
     "tokens",
     "context",
+    "speed",
+    "throughput",
+    "subagent",
     "dashboard",
     "stats",
     "monitor",
@@ -43,7 +46,8 @@
     "额度",
     "统计",
     "监控",
-    "上下文"
+    "上下文",
+    "速率"
   ],
   "main": "./src/extension.js",
   "activationEvents": [
@@ -156,6 +160,19 @@
           "minimum": 0,
           "markdownDescription": "%config.creditPriceUsd%"
         },
+        "toysForKiro.tokenUnit": {
+          "type": "string",
+          "default": "compact",
+          "enum": [
+            "compact",
+            "zh"
+          ],
+          "enumDescriptions": [
+            "%config.tokenUnit.compact%",
+            "%config.tokenUnit.zh%"
+          ],
+          "markdownDescription": "%config.tokenUnit%"
+        },
         "toysForKiro.importLegacySessions": {
           "type": "boolean",
           "default": true,
@@ -185,6 +202,19 @@
           "default": true,
           "description": "%config.statusBar.enabled%"
         },
+        "toysForKiro.statusBar.layout": {
+          "type": "string",
+          "default": "split",
+          "enum": [
+            "split",
+            "compact"
+          ],
+          "enumDescriptions": [
+            "%config.statusBar.layout.split%",
+            "%config.statusBar.layout.compact%"
+          ],
+          "description": "%config.statusBar.layout%"
+        },
         "toysForKiro.statusBar.mode": {
           "type": "string",
           "default": "session",
@@ -200,6 +230,11 @@
           ],
           "description": "%config.statusBar.mode%"
         },
+        "toysForKiro.experimental.chatOverlay": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "%config.experimental.chatOverlay%"
+        },
         "toysForKiro.refreshIntervalSeconds": {
           "type": "number",
           "default": 5,
@@ -213,16 +248,22 @@
           "enum": [
             "cycle",
             "today",
+            "yesterday",
             "24h",
+            "week",
             "7d",
+            "month",
             "30d",
             "all"
           ],
           "enumDescriptions": [
             "%range.cycle%",
             "%range.today%",
+            "%range.yesterday%",
             "%range.24h%",
+            "%range.week%",
             "%range.7d%",
+            "%range.month%",
             "%range.30d%",
             "%range.all%"
           ],

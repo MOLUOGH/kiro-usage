@@ -9,6 +9,7 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const SPARK_BUCKETS = 40;
 const HEALTH_BUCKETS = 36;
+const RECENT_SPEED_LIMIT = 14;
 // Heatmap: always 7 rows, at most 53 columns. Each cell covers the smallest of
 // these steps that fits the range; past 12 h the cells become days.
 const HM_ROWS = 7;
@@ -18,7 +19,20 @@ const MINUTE = 60_000;
 const HM_UNITS = [5, 10, 15, 20, 30, 60, 120, 180, 240, 360, 480, 720].map((m) => m * MINUTE);
 
 /** Range keys; the UI translates them (key 'range.<key>', or 'range.cycleFallback'). */
-const RANGE_KEYS = /** @type {const} */ (['cycle', 'today', '24h', '7d', '30d', 'all']);
+const RANGE_KEYS = /** @type {const} */ (['cycle', 'today', 'yesterday', '24h', 'week', '7d', 'month', '30d', 'all']);
+
+/** Canonical display order and palette keys for context window breakdown categories. */
+const CONTEXT_CATEGORY_ORDER = /** @type {const} */ ([
+  'messages',
+  'toolIO',
+  'steering',
+  'attached',
+  'skills',
+  'mcpTools',
+  'memory',
+  'system',
+  'other',
+]);
 
 /** @param {number} t */
 function startOfDay(t) {
@@ -41,8 +55,46 @@ function startOfWeek(t) {
   return d.getTime();
 }
 
+/** 1st of the local calendar month at 00:00. @param {number} t */
+function startOfMonth(t) {
+  const d = new Date(t);
+  return new Date(d.getFullYear(), d.getMonth(), 1).getTime();
+}
+
 /**
- * @typedef {{ key: string, label: string, from: number, to: number, resetAt?: string | null, utc?: boolean }} Range
+ * Linear-interpolated percentile on an ascending numeric array.
+ * @param {number[]} sorted
+ * @param {number} p 0..1
+ */
+function percentileSorted(sorted, p) {
+  if (!sorted.length) return null;
+  if (sorted.length === 1) return sorted[0];
+  const idx = (sorted.length - 1) * p;
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  return lo === hi ? sorted[lo] : sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
+}
+
+/**
+ * Peak request speed with Tukey upper-fence filtering so isolated buffered
+ * tail-flush spikes do not distort the reported peak when enough samples exist.
+ * @param {number[]} speeds
+ */
+function robustPeakSpeed(speeds) {
+  if (!speeds.length) return null;
+  if (speeds.length < 4) return Math.max(...speeds);
+  const sorted = [...speeds].sort((a, b) => a - b);
+  const q1 = percentileSorted(sorted, 0.25) ?? sorted[0];
+  const q3 = percentileSorted(sorted, 0.75) ?? sorted[sorted.length - 1];
+  const iqr = q3 - q1;
+  if (!(iqr > 0)) return sorted[sorted.length - 1];
+  const fence = q3 + 1.5 * iqr;
+  const inliers = sorted.filter((x) => x <= fence);
+  return inliers.length ? inliers[inliers.length - 1] : sorted[sorted.length - 1];
+}
+
+/**
+ * @typedef {{ key: string, label: string, from: number, to: number, resetAt?: string | null, utc?: boolean, ended?: boolean }} Range
  */
 
 /**
@@ -55,10 +107,18 @@ function resolveRange(key, { now, quota, earliest }) {
   switch (key) {
     case 'today':
       return { key, label: 'range.today', from: startOfDay(now), to };
+    case 'yesterday': {
+      const today0 = startOfDay(now);
+      return { key, label: 'range.yesterday', from: addDays(today0, -1), to: today0, ended: true };
+    }
     case '24h':
       return { key, label: 'range.24h', from: now - DAY, to };
+    case 'week':
+      return { key, label: 'range.week', from: startOfWeek(now), to };
     case '7d':
       return { key, label: 'range.7d', from: now - 7 * DAY, to };
+    case 'month':
+      return { key, label: 'range.month', from: startOfMonth(now), to };
     case '30d':
       return { key, label: 'range.30d', from: now - 30 * DAY, to };
     case 'all':
@@ -74,6 +134,81 @@ function resolveRange(key, { now, quota, earliest }) {
       return { key: 'cycle', label: 'range.cycleFallback', from: now - 30 * DAY, to, resetAt: null };
     }
   }
+}
+
+/**
+ * Build parent <-> subagent relationships across stored sessions.
+ * @param {any[]} sessions
+ */
+function buildSubagentIndex(sessions) {
+  /** @type {Map<string, any>} */
+  const byId = new Map();
+  for (const s of sessions) if (s && s.id) byId.set(s.id, s);
+  /** @type {Map<string, string>} */
+  const parentOf = new Map();
+  /** @type {Map<string, string>} */
+  const subNameOf = new Map();
+  for (const s of sessions) {
+    if (s.parentSessionId && s.parentSessionId !== s.id) {
+      parentOf.set(s.id, s.parentSessionId);
+    }
+    if (Array.isArray(s.subagentRefs)) {
+      for (const ref of s.subagentRefs) {
+        if (!ref || !ref.id || ref.id === s.id) continue;
+        if (ref.name) subNameOf.set(ref.id, ref.name);
+        if (!parentOf.has(ref.id)) parentOf.set(ref.id, s.id);
+      }
+    }
+  }
+  /** @type {Map<string, any[]>} */
+  const childrenOf = new Map();
+  for (const [childId, parentId] of parentOf) {
+    const child = byId.get(childId);
+    if (!child) continue;
+    const list = childrenOf.get(parentId) || [];
+    list.push(child);
+    childrenOf.set(parentId, list);
+  }
+  return { byId, parentOf, childrenOf, subNameOf };
+}
+
+/**
+ * Prevent double-counting credits when both a parent session's `delegated` rows
+ * and its child subagent sessions' own `main`/`aux` rows exist locally.
+ * @param {any[]} rows
+ * @param {any[]} sessions
+ */
+function dedupeDelegatedRows(rows, sessions) {
+  if (!sessions || !sessions.length) return rows;
+  const { byId, childrenOf } = buildSubagentIndex(sessions);
+  if (!childrenOf.size) return rows;
+  /** @type {Map<string, number>} */
+  const scaleByParent = new Map();
+  for (const [parentId, children] of childrenOf) {
+    const parent = byId.get(parentId);
+    if (!parent || !(parent.creditsDelegated > 0)) continue;
+    let childCredits = 0;
+    for (const c of children) {
+      if (c.source !== 'legacy') childCredits += (c.creditsMain || 0) + (c.creditsAux || 0);
+    }
+    if (childCredits > 0) {
+      const rem = Math.max(0, parent.creditsDelegated - childCredits);
+      scaleByParent.set(parentId, rem / parent.creditsDelegated);
+    }
+  }
+  if (!scaleByParent.size) return rows;
+  /** @type {any[]} */
+  const out = [];
+  for (const r of rows) {
+    if (r.kind === 'delegated' && scaleByParent.has(r.sessionId)) {
+      const factor = /** @type {number} */ (scaleByParent.get(r.sessionId));
+      if (factor <= 1e-9) continue;
+      out.push({ ...r, credits: (r.credits || 0) * factor });
+    } else {
+      out.push(r);
+    }
+  }
+  return out;
 }
 
 /**
@@ -130,11 +265,26 @@ function reconcile(sessionRows, logRows) {
         estInputTokens: null,
         estOutputTokens: null,
         status: null,
+        compacted: 0,
         logOnly: true,
       });
     }
   }
   return rows;
+}
+
+/**
+ * Resolve effective context window for a model, preferring explicit per-model user
+ * overrides, then Kiro's native reported session window, then default window.
+ * @param {string | null | undefined} modelId
+ * @param {import('./estimate').WindowSettings} settings
+ * @param {number | null | undefined} [nativeWindow]
+ */
+function effectiveWindowFor(modelId, settings, nativeWindow) {
+  const map = settings?.modelContextWindows || {};
+  if (modelId && typeof map[modelId] === 'number' && map[modelId] > 0) return map[modelId];
+  if (typeof nativeWindow === 'number' && nativeWindow > 0) return nativeWindow;
+  return contextWindowFor(modelId, settings);
 }
 
 /**
@@ -146,11 +296,36 @@ function enrichRows(rows, settings) {
     r.kind = r.kind || 'main';
     r.creditsKnown = typeof r.credits === 'number';
     r.credits = r.creditsKnown ? r.credits : 0;
-    r.inputTokens = typeof r.estInputTokens === 'number' ? r.estInputTokens : inputTokensFromPct(r.contextPct, r.modelId, settings) ?? 0;
+    const win = effectiveWindowFor(r.modelId, settings, r.sessionWindow);
+    r.inputTokens =
+      typeof r.estInputTokens === 'number'
+        ? r.estInputTokens
+        : typeof r.contextPct === 'number' && Number.isFinite(r.contextPct)
+          ? Math.round((r.contextPct / 100) * win)
+          : inputTokensFromPct(r.contextPct, r.modelId, settings) ?? 0;
     r.outputTokens = typeof r.estOutputTokens === 'number' ? r.estOutputTokens : 0;
     if (!r.outcome) r.outcome = r.status === 'ok' || r.status === 'cancelled' ? r.status : 'unknown';
-    const gen = typeof r.durationMs === 'number' ? r.durationMs - (r.firstEventMs ?? 0) : null;
-    r.speed = r.source !== 'legacy' && r.outputTokens > 0 && gen != null && gen >= 500 ? r.outputTokens / (gen / 1000) : null;
+    const ttft = r.firstEventMs ?? r.firstVisibleMs ?? 0;
+    const gen = typeof r.durationMs === 'number' ? r.durationMs - ttft : null;
+    if (r.source === 'legacy' || !(r.outputTokens > 0) || typeof r.durationMs !== 'number' || r.durationMs <= 0) {
+      r.speed = null;
+    } else if (gen != null && gen >= 500) {
+      if (gen < 1500 && r.durationMs >= 5000 && gen / r.durationMs < 0.08 && r.outputTokens >= 300) {
+        // Buffered large tool-call tail flush: fall back to end-to-end request duration.
+        r.speed = r.outputTokens / (r.durationMs / 1000);
+      } else {
+        r.speed = r.outputTokens / (gen / 1000);
+      }
+    } else if (gen != null && gen >= 80 && r.outputTokens <= 200) {
+      // Short reply that finished streaming in 80-499ms after first token.
+      const raw = r.outputTokens / (gen / 1000);
+      r.speed = raw <= 260 ? raw : r.outputTokens / (r.durationMs / 1000);
+    } else if (r.durationMs >= 200) {
+      // Single-chunk short response where firstEventMs ~= durationMs.
+      r.speed = r.outputTokens / (r.durationMs / 1000);
+    } else {
+      r.speed = null;
+    }
   }
   return rows;
 }
@@ -197,10 +372,10 @@ function buildHeatmap(rows, range) {
     c.credits += r.credits;
   };
   // Window to draw. Ranges shorter than a day show the whole day, so "today"
-  // keeps its shape in the morning.
+  // keeps its shape in the morning. Closed historical ranges like "yesterday" keep their bounds.
   let from = range.from;
   let to = range.to;
-  if (to - from < DAY) {
+  if (to - from < DAY && !range.ended) {
     from = startOfDay(from);
     to = Math.max(to, addDays(from, 1));
   }
@@ -261,18 +436,39 @@ function buildHeatmap(rows, range) {
 
 /** @param {any[]} main @param {Range} range */
 function buildHealth(main, range) {
-  /** @type {Map<string, { model: string, ok: number, error: number, cancelled: number, total: number, buckets: Array<{ ok: number, error: number, cancelled: number, total: number }> }>} */
+  /** @type {Map<string, { model: string, ok: number, error: number, cancelled: number, total: number, ttftSum: number, ttftN: number, speedTok: number, speedMs: number, speeds: number[], buckets: Array<{ ok: number, error: number, cancelled: number, total: number }> }>} */
   const by = new Map();
   for (const r of main) {
     if (!r.modelId || r.ts == null) continue;
     let m = by.get(r.modelId);
     if (!m) {
-      m = { model: r.modelId, ok: 0, error: 0, cancelled: 0, total: 0, buckets: Array.from({ length: HEALTH_BUCKETS }, () => ({ ok: 0, error: 0, cancelled: 0, total: 0 })) };
+      m = {
+        model: r.modelId,
+        ok: 0,
+        error: 0,
+        cancelled: 0,
+        total: 0,
+        ttftSum: 0,
+        ttftN: 0,
+        speedTok: 0,
+        speedMs: 0,
+        speeds: [],
+        buckets: Array.from({ length: HEALTH_BUCKETS }, () => ({ ok: 0, error: 0, cancelled: 0, total: 0 })),
+      };
       by.set(r.modelId, m);
     }
     const key = r.outcome === 'ok' ? 'ok' : r.outcome === 'error' ? 'error' : r.outcome === 'cancelled' ? 'cancelled' : null;
     m.total++;
     if (key) m[key]++;
+    if (typeof r.firstEventMs === 'number') {
+      m.ttftSum += r.firstEventMs;
+      m.ttftN++;
+    }
+    if (r.speed != null && r.speed > 0) {
+      m.speedTok += r.outputTokens;
+      m.speedMs += (r.outputTokens / r.speed) * 1000;
+      m.speeds.push(r.speed);
+    }
     const i = bucketOf(range.from, range.to, HEALTH_BUCKETS, r.ts);
     if (i >= 0) {
       m.buckets[i].total++;
@@ -286,7 +482,14 @@ function buildHealth(main, range) {
     .map((m) => {
       ok += m.ok;
       error += m.error;
-      return { ...m, rate: m.ok + m.error > 0 ? m.ok / (m.ok + m.error) : null };
+      const { ttftSum, ttftN, speedTok, speedMs, speeds, ...rest } = m;
+      return {
+        ...rest,
+        rate: m.ok + m.error > 0 ? m.ok / (m.ok + m.error) : null,
+        avgTtftMs: ttftN > 0 ? ttftSum / ttftN : null,
+        avgSpeed: speedMs > 0 ? speedTok / (speedMs / 1000) : null,
+        peakSpeed: robustPeakSpeed(speeds),
+      };
     });
   return { overall: ok + error > 0 ? ok / (ok + error) : null, models, bucketMs: (range.to - range.from) / HEALTH_BUCKETS, from: range.from };
 }
@@ -320,10 +523,41 @@ function buildDistribution(rows) {
 }
 
 /**
- * @param {any[]} rows enriched rows within range
- * @param {{ range: Range, price: number }} ctx
+ * Aggregate top tools across sessions active within `range`.
+ * @param {any[] | undefined} sessions
+ * @param {Range} range
+ * @param {number} [top]
  */
-function buildOverview(rows, { range, price }) {
+function buildTopTools(sessions, range, top = 8) {
+  if (!Array.isArray(sessions) || !sessions.length) return [];
+  /** @type {Map<string, { name: string, count: number, durationMs: number, tokens: number, errors: number }>} */
+  const byName = new Map();
+  for (const s of sessions) {
+    if ((s.updatedAt ?? 0) < range.from || !Array.isArray(s.toolStats)) continue;
+    for (const t of s.toolStats) {
+      if (!t || !t.name) continue;
+      let cur = byName.get(t.name);
+      if (!cur) {
+        cur = { name: t.name, count: 0, durationMs: 0, tokens: 0, errors: 0 };
+        byName.set(t.name, cur);
+      }
+      cur.count += t.count || 0;
+      cur.durationMs += t.durationMs || 0;
+      cur.tokens += t.tokens || 0;
+      cur.errors += t.errors || 0;
+    }
+  }
+  return [...byName.values()]
+    .filter((t) => t.count > 0)
+    .sort((a, b) => b.count - a.count || b.tokens - a.tokens || b.durationMs - a.durationMs)
+    .slice(0, top);
+}
+
+/**
+ * @param {any[]} rows enriched rows within range
+ * @param {{ range: Range, price: number, sessions?: any[] }} ctx
+ */
+function buildOverview(rows, { range, price, sessions }) {
   const main = rows.filter((r) => r.kind === 'main');
   const totals = {
     requests: main.length,
@@ -336,17 +570,27 @@ function buildOverview(rows, { range, price }) {
     usd: 0,
     avgCredits: /** @type {number | null} */ (null),
     avgTtftMs: /** @type {number | null} */ (null),
+    p95TtftMs: /** @type {number | null} */ (null),
+    avgSpeed: /** @type {number | null} */ (null),
+    peakSpeed: /** @type {number | null} */ (null),
+    compactions: 0,
     legacyRequests: 0,
   };
   let mainCredits = 0;
   let metered = 0;
   let ttft = 0;
-  let ttftN = 0;
+  /** @type {number[]} */
+  const ttfts = [];
+  let speedTok = 0;
+  let speedMs = 0;
+  /** @type {number[]} */
+  const speeds = [];
   for (const r of main) {
     if (r.outcome === 'ok') totals.ok++;
     else if (r.outcome === 'error') totals.errors++;
     else if (r.outcome === 'cancelled') totals.cancelled++;
     if (r.source === 'legacy') totals.legacyRequests++;
+    if (r.compacted) totals.compactions++;
     totals.inputTokens += r.inputTokens;
     totals.outputTokens += r.outputTokens;
     if (r.credits > 0) {
@@ -355,13 +599,24 @@ function buildOverview(rows, { range, price }) {
     }
     if (typeof r.firstEventMs === 'number') {
       ttft += r.firstEventMs;
-      ttftN++;
+      ttfts.push(r.firstEventMs);
+    }
+    if (r.speed != null && r.speed > 0) {
+      speedTok += r.outputTokens;
+      speedMs += (r.outputTokens / r.speed) * 1000;
+      speeds.push(r.speed);
     }
   }
   for (const r of rows) totals.credits += r.credits;
   totals.usd = totals.credits * price;
   totals.avgCredits = metered ? mainCredits / metered : null;
-  totals.avgTtftMs = ttftN ? ttft / ttftN : null;
+  totals.avgTtftMs = ttfts.length ? ttft / ttfts.length : null;
+  if (ttfts.length) {
+    ttfts.sort((a, b) => a - b);
+    totals.p95TtftMs = percentileSorted(ttfts, 0.95);
+  }
+  totals.avgSpeed = speedMs > 0 ? speedTok / (speedMs / 1000) : null;
+  totals.peakSpeed = robustPeakSpeed(speeds);
 
   const spark = {
     requests: new Array(SPARK_BUCKETS).fill(0),
@@ -384,6 +639,7 @@ function buildOverview(rows, { range, price }) {
     heatmap: buildHeatmap(rows, range),
     health: buildHealth(main, range),
     distribution: buildDistribution(rows),
+    topTools: buildTopTools(sessions, range),
   };
 }
 
@@ -419,6 +675,7 @@ function buildRequestList(rows, filters = {}, limit = 500) {
       errorType: r.errorType ?? null,
       isRetry: !!r.isRetry,
       isFallback: !!r.isFallback,
+      compacted: !!r.compacted,
       contextPct: r.contextPct ?? null,
       inputTokens: r.inputTokens,
       outputTokens: r.outputTokens,
@@ -431,23 +688,101 @@ function buildRequestList(rows, filters = {}, limit = 500) {
 }
 
 /**
+ * Normalize raw session context breakdown against the resolved context window and
+ * server-reported usage percentage so categories sum cleanly to usedTokens.
+ * @param {any} session
+ * @param {number} windowTokens
+ * @param {number | null} usedTokens
+ */
+function buildContextBreakdown(session, windowTokens, usedTokens) {
+  const cb = session?.contextBreakdown;
+  if (!cb || typeof cb !== 'object' || session.source === 'legacy' || !(windowTokens > 0)) return null;
+
+  /** @type {Record<string, number>} */
+  const raw = {
+    messages: Math.max(0, Math.round(cb.messages || 0)),
+    toolIO: Math.max(0, Math.round(cb.toolIO || 0)),
+    steering: Math.max(0, Math.round(cb.steering || 0)),
+    attached: Math.max(0, Math.round(cb.attached || 0)),
+    skills: Math.max(0, Math.round(cb.skills || 0)),
+    mcpTools: Math.max(0, Math.round(cb.mcpTools || 0)),
+    memory: Math.max(0, Math.round(cb.memory || 0)),
+    system: Math.max(0, Math.round(cb.system || 0)),
+    other: Math.max(0, Math.round(cb.other || 0)),
+  };
+
+  if (cb.source === 'estimated' && usedTokens != null && usedTokens >= 0) {
+    const visibleKeys = ['messages', 'toolIO', 'steering', 'attached', 'skills', 'mcpTools', 'memory'];
+    const visibleSum = visibleKeys.reduce((s, k) => s + raw[k], 0);
+    let inferredSys = 0;
+    if (typeof cb.firstPct === 'number' && cb.firstPct > 0) {
+      const firstTotal = Math.round((cb.firstPct / 100) * windowTokens);
+      inferredSys = Math.max(0, firstTotal - Math.max(0, Math.round(cb.firstVisibleTokens || 0)));
+    }
+    if (visibleSum <= usedTokens) {
+      raw.system = Math.min(inferredSys, usedTokens - visibleSum);
+      raw.other = Math.max(0, usedTokens - visibleSum - raw.system);
+    } else if (visibleSum > 0) {
+      // Scale visible categories down proportionally when truncated or custom window is smaller.
+      const scale = usedTokens / visibleSum;
+      let acc = 0;
+      for (const k of visibleKeys) {
+        raw[k] = Math.floor(raw[k] * scale);
+        acc += raw[k];
+      }
+      raw.messages += Math.max(0, usedTokens - acc);
+      raw.system = 0;
+      raw.other = 0;
+    }
+  } else if (cb.source === 'native' && usedTokens != null && usedTokens > 0) {
+    const sum = CONTEXT_CATEGORY_ORDER.reduce((s, k) => s + raw[k], 0);
+    if (sum < usedTokens) raw.other += usedTokens - sum;
+  }
+
+  const alwaysShow = new Set(['messages', 'toolIO', 'steering', 'mcpTools']);
+  const categories = CONTEXT_CATEGORY_ORDER.filter((k) => raw[k] > 0 || alwaysShow.has(k)).map((key) => ({
+    key,
+    tokens: raw[key],
+    pct: (raw[key] / windowTokens) * 100,
+  }));
+
+  const freeTokens = usedTokens != null ? Math.max(0, windowTokens - usedTokens) : null;
+  const freePct = freeTokens != null ? (freeTokens / windowTokens) * 100 : null;
+  return {
+    source: cb.source || 'estimated',
+    userTokens: Math.max(0, Math.round(cb.user || 0)),
+    assistantTokens: Math.max(0, Math.round(cb.assistant || 0)),
+    summaryTokens: Math.max(0, Math.round(cb.summary || 0)),
+    categories,
+    freeTokens,
+    freePct,
+  };
+}
+
+/**
  * Per-session statistics (the status bar tooltip and the session detail card).
  * @param {any} session
  * @param {any[]} rows enriched rows of this session
- * @param {{ price: number, settings: import('./estimate').WindowSettings }} ctx
+ * @param {{ price: number, settings: import('./estimate').WindowSettings, childStats?: any[], classifierCalls?: number }} ctx
  */
-function buildSessionStats(session, rows, { price, settings }) {
+function buildSessionStats(session, rows, { price, settings, childStats = [], classifierCalls = 0 }) {
   const main = rows.filter((r) => r.kind === 'main').sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0));
   let input = 0;
   let output = 0;
   let duration = 0;
   let durationN = 0;
   let ttft = 0;
-  let ttftN = 0;
+  /** @type {number[]} */
+  const ttfts = [];
+  /** @type {number | null} */
+  let latestTtftMs = null;
   let speedTokens = 0;
   let speedMs = 0;
-  let peak = null;
+  /** @type {number[]} */
+  const speeds = [];
   let latest = null;
+  /** @type {Array<{ ts: number | null, modelId: string | null, speed: number, outputTokens: number, ttftMs: number | null, durationMs: number | null }>} */
+  const speedPoints = [];
   const outcomes = { ok: 0, error: 0, cancelled: 0, unknown: 0 };
   for (const r of main) {
     input += r.inputTokens;
@@ -459,47 +794,129 @@ function buildSessionStats(session, rows, { price, settings }) {
     }
     if (typeof r.firstEventMs === 'number') {
       ttft += r.firstEventMs;
-      ttftN++;
+      ttfts.push(r.firstEventMs);
+      latestTtftMs = r.firstEventMs;
     }
-    if (r.speed != null) {
+    if (r.speed != null && r.speed > 0) {
       speedTokens += r.outputTokens;
-      speedMs += r.durationMs - (r.firstEventMs ?? 0);
-      peak = peak == null ? r.speed : Math.max(peak, r.speed);
+      speedMs += (r.outputTokens / r.speed) * 1000;
+      speeds.push(r.speed);
       latest = r.speed;
+      speedPoints.push({
+        ts: r.ts ?? null,
+        modelId: r.modelId ?? null,
+        speed: r.speed,
+        outputTokens: r.outputTokens,
+        ttftMs: r.firstEventMs ?? null,
+        durationMs: r.durationMs ?? null,
+      });
     }
   }
   const legacy = session.source === 'legacy';
   const lastModel = main.length ? main[main.length - 1].modelId : session.modelId;
-  const window = contextWindowFor(lastModel, settings);
+  const window = effectiveWindowFor(lastModel, settings, session.contextWindow);
+  const ctxPct = typeof session.contextPct === 'number' && Number.isFinite(session.contextPct) ? session.contextPct : null;
+  const ctxTokens = ctxPct != null ? Math.round((ctxPct / 100) * window) : null;
   const creditsTotal = legacy ? null : session.creditsMain + session.creditsDelegated + session.creditsAux;
   const modelTimeEstimated = durationN === 0;
+  const sortedTtfts = [...ttfts].sort((a, b) => a - b);
+  const recent = speedPoints.slice(-RECENT_SPEED_LIMIT);
+  const recentAvg = recent.length ? recent.reduce((s, p) => s + p.speed, 0) / recent.length : null;
+  const breakdown = buildContextBreakdown(session, window, ctxTokens);
+
+  let subagents = null;
+  if (childStats.length > 0) {
+    let subTok = 0;
+    let subReq = 0;
+    let subTools = 0;
+    let subChildCredits = 0;
+    for (const cs of childStats) {
+      subTok += cs.tokens?.total || 0;
+      subReq += cs.requests || 0;
+      subTools += cs.toolCalls || 0;
+      subChildCredits += cs.credits?.total || 0;
+    }
+    const subCredits = Math.max(session.creditsDelegated || 0, subChildCredits);
+    const ownNonDel = legacy ? 0 : (session.creditsMain || 0) + (session.creditsAux || 0);
+    const combinedCredits = legacy ? subCredits : ownNonDel + subCredits;
+    subagents = {
+      count: childStats.length,
+      items: childStats.map((cs) => ({
+        id: cs.id,
+        name: cs.subagentName || cs.title || cs.id,
+        title: cs.title || cs.subagentName || cs.id,
+        modelId: cs.modelId,
+        contextPct: cs.context?.pct ?? null,
+        contextTokens: cs.context?.tokens ?? null,
+        window: cs.context?.window ?? window,
+        tokensTotal: cs.tokens?.total || 0,
+        credits: cs.credits?.total ?? null,
+        usd: cs.credits?.usd ?? null,
+        avgSpeed: cs.speed?.avg ?? null,
+        requests: cs.requests || 0,
+        toolCalls: cs.toolCalls || 0,
+        updatedAt: cs.updatedAt ?? null,
+      })),
+      totals: {
+        tokens: subTok,
+        combinedTokens: input + output + subTok,
+        requests: subReq,
+        combinedRequests: main.length + subReq,
+        toolCalls: subTools,
+        combinedToolCalls: (session.toolCalls || 0) + subTools,
+        credits: subCredits,
+        combinedCredits,
+        usd: subCredits * price,
+        combinedUsd: combinedCredits * price,
+      },
+    };
+  }
+
   return {
     id: session.id,
     title: session.title,
     source: session.source,
     workspace: session.workspaces?.[0] ?? null,
     modelId: lastModel,
+    parentSessionId: session.parentSessionId || null,
+    isSubagent: Boolean(session.parentSessionId || session.createdReason === 'subagent'),
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
     turns: session.turns,
     requests: main.length,
     toolCalls: session.toolCalls,
+    compactions: session.compactions || 0,
+    autoApprovals: Math.max(session.autoApprovals || 0, classifierCalls || 0),
     credits: legacy
       ? null
       : { main: session.creditsMain, delegated: session.creditsDelegated, aux: session.creditsAux, total: creditsTotal, usd: (creditsTotal ?? 0) * price },
     tokens: { input, output, total: input + output },
     context: {
-      pct: session.contextPct,
-      tokens: inputTokensFromPct(session.contextPct, lastModel, settings),
+      pct: ctxPct,
+      tokens: ctxTokens,
       window,
+      freeTokens: breakdown ? breakdown.freeTokens : ctxTokens != null ? Math.max(0, window - ctxTokens) : null,
+      freePct: breakdown ? breakdown.freePct : ctxPct != null ? Math.max(0, 100 - ctxPct) : null,
+      compactions: session.compactions || 0,
+      breakdown,
     },
     timing: {
-      avgTtftMs: ttftN ? ttft / ttftN : null,
+      avgTtftMs: ttfts.length ? ttft / ttfts.length : null,
+      p95TtftMs: percentileSorted(sortedTtfts, 0.95),
+      latestTtftMs,
       modelTimeMs: modelTimeEstimated ? (session.turnTimeMs > 0 ? Math.max(0, session.turnTimeMs - session.toolTimeMs) : null) : duration,
       modelTimeEstimated,
       toolTimeMs: session.toolTimeMs || null,
     },
-    speed: { avg: speedMs > 0 ? speedTokens / (speedMs / 1000) : null, peak, latest },
+    speed: {
+      avg: speedMs > 0 ? speedTokens / (speedMs / 1000) : null,
+      peak: robustPeakSpeed(speeds),
+      latest,
+      recentAvg,
+      recent,
+    },
+    tools: Array.isArray(session.toolStats) ? session.toolStats : [],
+    subagents,
     outcomes,
   };
 }
@@ -519,6 +936,7 @@ function buildSessionList(sessions, rows, range) {
     a.tokens += r.inputTokens + r.outputTokens;
     agg.set(r.sessionId, a);
   }
+  const { parentOf, childrenOf } = buildSubagentIndex(sessions);
   return sessions
     .filter((s) => (s.updatedAt ?? 0) >= range.from)
     .map((s) => ({
@@ -527,6 +945,10 @@ function buildSessionList(sessions, rows, range) {
       source: s.source,
       workspace: s.workspaces?.[0] ?? null,
       modelId: s.modelId,
+      parentSessionId: parentOf.get(s.id) || s.parentSessionId || null,
+      isSubagent: Boolean(parentOf.get(s.id) || s.parentSessionId || s.createdReason === 'subagent'),
+      subagentCount: (childrenOf.get(s.id) || []).length || (Array.isArray(s.subagentRefs) ? s.subagentRefs.length : 0),
+      compactions: s.compactions || 0,
       updatedAt: s.updatedAt,
       turns: s.turns,
       requests: agg.get(s.id)?.requests ?? 0,
@@ -582,9 +1004,18 @@ function buildQuotaForecast(quota, cycle, now) {
 
 module.exports = {
   RANGE_KEYS,
+  CONTEXT_CATEGORY_ORDER,
+  RECENT_SPEED_LIMIT,
   resolveRange,
   reconcile,
+  dedupeDelegatedRows,
+  buildSubagentIndex,
   enrichRows,
+  effectiveWindowFor,
+  robustPeakSpeed,
+  percentileSorted,
+  buildContextBreakdown,
+  buildTopTools,
   buildOverview,
   buildHeatmap,
   buildHealth,
@@ -595,4 +1026,5 @@ module.exports = {
   buildQuotaForecast,
   startOfDay,
   startOfWeek,
+  startOfMonth,
 };

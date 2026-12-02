@@ -1,5 +1,29 @@
 # Changelog / 更新日志
 
+## 0.5.2
+
+### English
+
+- **Context window breakdown & compaction tracking**: parses active session history, tool I/O, Steering rules, attached files, MCP tools, skills, memory, and system overhead (plus Kiro's native `contextBreakdown` and window size when present), tracks `summarization` compaction watermarks (`Compacted Nx`), and renders a multi-segment color bar in both the status bar hover popover (inline SVG) and the Session detail card (with bidirectional hover highlighting).
+- **Dual status bar with live speed & throughput curve**: defaults to a two-item status bar (`split`, configurable to `compact` via `toysForKiro.statusBar.layout`) pairing the Context ring on the left with live/latest `tok/s` and credits on the right. Hovering or opening a session shows average speed, outlier-filtered peak speed, latest speed, P95 TTFT, and a 14-request **Recent throughput** spline chart; Overview also shows per-model speed and latency.
+- **Subagent hierarchy & auto-approval attribution**: links child subagent sessions (`parentSessionId` / `sub_agent_start`) under their parent session with per-subagent progress bars and combined totals, prevents double-counting `delegated` credits against local child sessions, and counts Kiro **Approve for me** auto-approved actions.
+- **Extended time ranges**: added **Yesterday** (`yesterday`), **This week** (`week`), and **This month** (`month`) ranges alongside the existing options, and remembers the last selected range across panel reopens.
+- **Token unit (`K/M/B` / `万/亿`) & sub-cent USD precision**: added `toysForKiro.tokenUnit` (`compact` vs Chinese `万/亿`) and preserved 3–4 decimal places for sub-cent USD amounts (`$0.004`) across the status bar and dashboard.
+- **Built-in categorized Settings page**: added a dedicated **Settings** tab right inside the Kiro Usage dashboard (`General`, `Status & Chat`, `Storage & Data` sub-tabs, real-time cross-group search, pill toggle switches, index maintenance actions, and an About card) synced two-way with VS Code settings.
+- **Experimental chat input bar overlay (enabled by default)**: `toysForKiro.experimental.chatOverlay` (`true` by default) connects via local `127.0.0.1` CDP (`~/.kiro/argv.json`) to inject a live `tok/s` pill next to Kiro's chat model selector and replace Kiro's native context ring tooltip with our rich Context breakdown popover; turning it off immediately removes all injected DOM nodes and cleans up `argv.json`.
+- **Top tool calls & request diagnostics**: added a **Top tool calls** breakdown (calls, context tokens, wall duration, failures) on Overview and Session cards, plus compaction badges and one-click desensitized diagnostic copy on the Requests table.
+
+### 简体中文
+
+- **自研上下文结构拆解与压缩水位线追踪**：只读解析当前活跃会话的对话消息、工具读写、Steering 规则、附加文件与工作区、MCP 工具、技能、记忆及系统开销（同时兼容 Kiro 原生 `contextBreakdown` 与窗口大小），自动识别 `summarization` 上下文压缩水位线并标注「已压缩 N 次」，在状态栏悬停卡片（内嵌矢量分段条 SVG）与会话详情页（双向悬停联动高亮）同步展示。
+- **双状态栏实时速率与近 14 次吞吐曲线**：状态栏默认升级为双项布局（`split`，可通过 `toysForKiro.statusBar.layout` 切回 `compact` 合并项），左侧独立悬停查看上下文结构，右侧显示实时/最近 `tok/s` 与用量；悬停卡片与会话详情页新增平均速率、去毛刺峰值速率、最近速率、首包延迟 P95 及「最近吞吐趋势」平滑曲线，概览页同步补充各模型平均速率与首包延迟。
+- **子智能体层级关联与自动审批统计**：基于 `parentSessionId` 与 `sub_agent_start` 将子智能体会话挂载至父会话下，展示各子智能体上下文进度与主从合并总计，消除父会话 `delegated` 与本地子会话重复计费问题，并统计 Kiro「Approve for me」自动审批触发次数。
+- **扩展快捷时间范围**：新增「昨天」（`yesterday`）、「本周」（`week`）、「本月」（`month`）三个时间维度，并支持记忆面板上次选择的时间范围。
+- **中文万亿计数单位与小额美元精度优化**：新增 `toysForKiro.tokenUnit`（支持 `K/M/B` 与 `万/亿` 切换），并为不足 1 美分的非零折算金额自动保留 3–4 位小数（如 `$0.004`）。
+- **面板内置分层设置页**：在用量面板顶栏新增独立「设置」视图（含「常规与显示」「状态栏与聊天框」「存储与维护」三大分组、实时跨组搜索、胶囊开关、数据导出与索引维护操作及底部「关于」卡片），与客户端底层配置实时双向同步。
+- **实验性聊天输入框内嵌指标（默认开启）**：新增默认开启的 `toysForKiro.experimental.chatOverlay` 开关；通过本机 `127.0.0.1` 调试通道（自动维护 `~/.kiro/argv.json`）在 Kiro 聊天框模型选择器旁注入实时 `tok/s` 胶囊，并将原生圆环悬停气泡替换为自研彩色上下文结构浮窗；关闭开关即刻卸载全部注入节点并还原启动配置。
+- **高频工具排行与请求一键复制诊断**：概览页与会话详情新增「高频工具调用」统计（调用次数、上下文估算、累计耗时、失败数），请求表新增压缩轮次标签与脱敏诊断摘要一键复制按钮。
+
 ## 0.5.1
 
 ### English

@@ -4,11 +4,22 @@
 const { estimateTokens } = require('./estimate');
 
 /** Bump when parsing rules change so stored sessions get re-parsed. */
-const PARSER_VERSION = 2;
+const PARSER_VERSION = 3;
 
 const EPS = 1e-9;
-const TYPE_RE = /"payload":\{"type":"([a-z_]+)"/;
+const TYPE_RE = /"payload":\{"type":"([a-zA-Z_]+)"/;
+const BASE64_DATA_RE = /"data"\s*:\s*"[^"]*"/g;
+const IMAGE_TOKENS = 1200;
+const DOC_TOKENS = 800;
+const TOP_TOOLS_LIMIT = 12;
+
 const INTERESTING = new Set([
+  'user',
+  'session_start',
+  'steering_inclusion',
+  'tombstone',
+  'sub_agent_start',
+  'sub_agent_complete',
   'turn_start',
   'turn_end',
   'assistant',
@@ -19,6 +30,42 @@ const INTERESTING = new Set([
 ]);
 
 /**
+ * @typedef {object} ToolStatItem
+ * @property {string} name
+ * @property {number} count
+ * @property {number} durationMs
+ * @property {number} tokens
+ * @property {number} errors
+ */
+
+/**
+ * @typedef {object} SubagentRef
+ * @property {string} id
+ * @property {string} name
+ * @property {string | null} status
+ */
+
+/**
+ * @typedef {object} RawContextBreakdown
+ * @property {'native' | 'estimated'} source
+ * @property {number | null} [windowTokens]
+ * @property {number | null} [firstPct]
+ * @property {number} [firstVisibleTokens]
+ * @property {number} messages
+ * @property {number} user
+ * @property {number} assistant
+ * @property {number} summary
+ * @property {number} toolIO
+ * @property {number} steering
+ * @property {number} skills
+ * @property {number} mcpTools
+ * @property {number} memory
+ * @property {number} attached
+ * @property {number} system
+ * @property {number} other
+ */
+
+/**
  * @typedef {object} SessionRecord
  * @property {string} id
  * @property {'v1' | 'legacy'} source
@@ -26,6 +73,8 @@ const INTERESTING = new Set([
  * @property {string[]} workspaces
  * @property {string | null} modelId
  * @property {string | null} agentMode
+ * @property {string | null} parentSessionId
+ * @property {string | null} createdReason
  * @property {number | null} createdAt
  * @property {number | null} updatedAt
  * @property {string | null} status
@@ -33,11 +82,17 @@ const INTERESTING = new Set([
  * @property {number} creditsDelegated
  * @property {number} creditsAux
  * @property {number | null} contextPct
+ * @property {number | null} contextWindow
+ * @property {number} compactions
+ * @property {number} autoApprovals
  * @property {number} turns
  * @property {number} userMessages
  * @property {number} toolCalls
  * @property {number} toolTimeMs
  * @property {number} turnTimeMs
+ * @property {RawContextBreakdown | null} contextBreakdown
+ * @property {ToolStatItem[]} toolStats
+ * @property {SubagentRef[]} subagentRefs
  */
 
 /**
@@ -55,6 +110,7 @@ const INTERESTING = new Set([
  * @property {number | null} estOutputTokens
  * @property {number | null} durationMs
  * @property {string | null} status   'ok' | 'cancelled' | 'unknown'
+ * @property {boolean} [compacted]
  */
 
 /** @param {unknown} v */
@@ -88,6 +144,11 @@ function safeJson(v) {
   } catch {
     return '';
   }
+}
+
+/** @param {number} chars */
+function charsToTokens(chars) {
+  return chars > 0 ? Math.ceil(chars / 4) : 0;
 }
 
 /**
@@ -125,6 +186,8 @@ function emptySession(id, source) {
     workspaces: [],
     modelId: null,
     agentMode: null,
+    parentSessionId: null,
+    createdReason: null,
     createdAt: null,
     updatedAt: null,
     status: null,
@@ -132,17 +195,72 @@ function emptySession(id, source) {
     creditsDelegated: 0,
     creditsAux: 0,
     contextPct: null,
+    contextWindow: null,
+    compactions: 0,
+    autoApprovals: 0,
     turns: 0,
     userMessages: 0,
     toolCalls: 0,
     toolTimeMs: 0,
     turnTimeMs: 0,
+    contextBreakdown: null,
+    toolStats: [],
+    subagentRefs: [],
   };
 }
 
 /** @param {unknown} v */
 function stringArray(v) {
   return Array.isArray(v) ? v.filter((x) => typeof x === 'string') : [];
+}
+
+/**
+ * Convert Kiro's optional native `usage_summary.contextBreakdown` (`Xup` schema)
+ * into our compact numeric breakdown structure.
+ * @param {any} cb
+ * @returns {RawContextBreakdown | null}
+ */
+function parseNativeContextBreakdown(cb) {
+  if (!cb || typeof cb !== 'object' || !cb.categories || typeof cb.categories !== 'object') return null;
+  const c = cb.categories;
+  const winTokens = typeof cb.window?.sizeTokens === 'number' && cb.window.sizeTokens > 0 ? Math.round(cb.window.sizeTokens) : null;
+  /** @param {any} cat */
+  const tokOf = (cat) => {
+    if (!cat || typeof cat !== 'object') return 0;
+    if (winTokens && typeof cat.percent === 'number' && Number.isFinite(cat.percent) && cat.percent > 0) {
+      return Math.round((cat.percent / 100) * winTokens);
+    }
+    return charsToTokens(num(cat.chars));
+  };
+  const history = c.history && typeof c.history === 'object' ? c.history : {};
+  const user = charsToTokens(num(history.userChars) + num(history.inboundMessageChars));
+  const assistant = charsToTokens(num(history.assistantChars) + num(history.thinkingChars));
+  const summary = charsToTokens(num(history.compactionSummaryChars));
+  const messages = Math.max(tokOf(c.history), user + assistant + summary);
+  return {
+    source: 'native',
+    windowTokens: winTokens,
+    messages,
+    user,
+    assistant,
+    summary,
+    toolIO: tokOf(c.toolIO),
+    steering: tokOf(c.steering),
+    skills: tokOf(c.skills) + tokOf(c.skillsIndex),
+    mcpTools: tokOf(c.mcpTools),
+    memory: tokOf(c.memory),
+    attached: tokOf(c.attachedFiles) + tokOf(c.workspace),
+    system: tokOf(c.kiroInstructions) + tokOf(c.toolSpecs) + tokOf(c.agentsIndex) + tokOf(c.powersIndex),
+    other: tokOf(c.other),
+  };
+}
+
+/** @param {any} p */
+function isMcpToolPayload(p) {
+  const kiro = p?._meta?.kiro;
+  if (kiro && typeof kiro === 'object' && (typeof kiro.serverName === 'string' || p.toolOrigin === 'acp')) return true;
+  if (p?.toolOrigin === 'acp') return true;
+  return typeof p?.toolName === 'string' && (p.toolName.includes('___') || p.toolName.startsWith('mcp_'));
 }
 
 /**
@@ -160,6 +278,8 @@ function parseSession(meta, jsonl, opts = {}) {
   session.workspaces = ws.length ? ws : stringArray(m.rootPaths);
   session.modelId = normalizeModelId(m.modelId);
   session.agentMode = typeof m.agentMode === 'string' ? m.agentMode : null;
+  session.parentSessionId = typeof m.parentSessionId === 'string' && m.parentSessionId ? m.parentSessionId : null;
+  session.createdReason = typeof m.createdReason === 'string' && m.createdReason ? m.createdReason : null;
   session.createdAt = toMs(m.createdAt);
   session.updatedAt = toMs(m.lastModifiedAt);
   session.status = typeof m.status === 'string' ? m.status : null;
@@ -180,16 +300,51 @@ function parseSession(meta, jsonl, opts = {}) {
   let del = 0;
   /** @type {number | null} */
   let delTs = null;
-  /** @type {Map<string, number>} */
+  /** @type {Map<string, { name: string, startTs: number | null, isMcp: boolean }>} */
   const toolStart = new Map();
   /** @type {Set<string>} */
   const seenTools = new Set();
+  /** @type {Map<string, ToolStatItem>} */
+  const toolAgg = new Map();
+  /** @type {Map<string, SubagentRef>} */
+  const subagents = new Map();
   /** @type {Array<[number, number]>} */
   const intervals = [];
   /** @type {number | null} */
   let firstTs = null;
   /** @type {number | null} */
   let lastTs = null;
+
+  // Active context tracking (pruned when Kiro writes a summarization tombstone).
+  /** @type {Array<{ id: string, cat: 'messages' | 'toolIO' | 'skills' | 'mcpTools' | 'memory' | 'attached', sub?: 'user' | 'assistant' | 'summary', tokens: number }>} */
+  const activeEntries = [];
+  /** @type {Set<string>} */
+  const seenSteering = new Set();
+  let fixedSteeringTokens = 0;
+  let fixedMemoryTokens = 0;
+  let fixedAttachedTokens = 0;
+  /** @type {{ pct: number, visible: number } | null} */
+  let firstContextSnap = null;
+  /** @type {RawContextBreakdown | null} */
+  let latestNativeBreakdown = null;
+  let pendingCompacted = false;
+
+  const visibleActiveTokens = () => {
+    let sum = fixedSteeringTokens + fixedMemoryTokens + fixedAttachedTokens;
+    for (const e of activeEntries) sum += e.tokens;
+    return sum;
+  };
+
+  /** @param {string} name */
+  const toolBucket = (name) => {
+    const key = name || 'unknown';
+    let b = toolAgg.get(key);
+    if (!b) {
+      b = { name: key, count: 0, durationMs: 0, tokens: 0, errors: 0 };
+      toolAgg.set(key, b);
+    }
+    return b;
+  };
 
   /** @param {unknown} id @param {number | null} ts */
   const turnFor = (id, ts) => {
@@ -215,6 +370,7 @@ function parseSession(meta, jsonl, opts = {}) {
     estOutputTokens: null,
     durationMs: null,
     status: 'ok',
+    compacted: false,
   });
 
   const flushSide = () => {
@@ -247,7 +403,9 @@ function parseSession(meta, jsonl, opts = {}) {
       estOutputTokens: estimateTokens(text),
       durationMs: null,
       status,
+      compacted: pendingCompacted,
     };
+    pendingCompacted = false;
     rows.push(r);
     if (t) t.requests.push(r);
     text = '';
@@ -259,28 +417,118 @@ function parseSession(meta, jsonl, opts = {}) {
     const head = TYPE_RE.exec(line.length > 400 ? line.slice(0, 400) : line);
     if (!head) continue;
     const type = head[1];
-    if (type === 'user') {
-      // User lines can hold base64 images; counting them is enough.
-      session.userMessages++;
-      continue;
-    }
     if (!INTERESTING.has(type)) continue;
+    if (type === 'user') session.userMessages++;
 
+    // Large user/tool lines can hold multi-MB base64 media; strip base64 blobs before JSON.parse.
+    const rawLine = line.length > 65536 ? line.replace(BASE64_DATA_RE, '"data":""') : line;
     let rec;
     try {
-      rec = JSON.parse(line);
+      rec = JSON.parse(rawLine);
     } catch {
       continue; // partial line while Kiro is writing
     }
     const p = rec && rec.payload;
     if (!p) continue;
+    const recId = typeof rec.id === 'string' ? rec.id : '';
     const ts = toMs(rec.timestamp);
-    if (ts != null) {
+    if (ts != null && type !== 'user') {
       if (firstTs == null) firstTs = ts;
       lastTs = ts;
+    } else if (ts != null && firstTs == null) {
+      firstTs = ts;
+    }
+
+    if (p._meta?.kiro?.classifierApproved === true) {
+      session.autoApprovals++;
     }
 
     switch (type) {
+      case 'user': {
+        const uTok = estimateTokens(typeof p.content === 'string' ? p.content : '');
+        if (uTok > 0) activeEntries.push({ id: recId, cat: 'messages', sub: 'user', tokens: uTok });
+        let attTok = 0;
+        if (Array.isArray(p.contextItems)) {
+          for (const ci of p.contextItems) {
+            if (ci && typeof ci.content === 'string') attTok += estimateTokens(ci.content);
+          }
+        }
+        if (typeof p.environmentContext === 'string') attTok += estimateTokens(p.environmentContext);
+        if (Array.isArray(p.images)) attTok += p.images.length * IMAGE_TOKENS;
+        if (Array.isArray(p.documents)) attTok += p.documents.length * DOC_TOKENS;
+        if (attTok > 0) activeEntries.push({ id: recId, cat: 'attached', tokens: attTok });
+        break;
+      }
+      case 'session_start': {
+        const comp = p.composition;
+        if (comp && typeof comp === 'object') {
+          fixedMemoryTokens += charsToTokens(num(comp.learningsChars) + num(comp.knowledgeChars));
+          fixedAttachedTokens += charsToTokens(num(comp.fileTreeChars) + num(comp.openFilesChars) + num(comp.repositoriesChars));
+          if (Array.isArray(comp.steeringFiles)) {
+            for (const sf of comp.steeringFiles) {
+              if (!sf || typeof sf !== 'object') continue;
+              const key = String(sf.uri || sf.name || '');
+              if (key && seenSteering.has(key)) continue;
+              if (key) seenSteering.add(key);
+              fixedSteeringTokens += charsToTokens(num(sf.chars));
+            }
+          }
+        }
+        if (Array.isArray(p.steeringDocuments)) {
+          for (const sd of p.steeringDocuments) {
+            if (!sd || typeof sd !== 'object') continue;
+            const key = String(sd.id || sd.displayName || '');
+            if (key && seenSteering.has(key)) continue;
+            if (key) seenSteering.add(key);
+            fixedSteeringTokens += estimateTokens(typeof sd.content === 'string' ? sd.content : '');
+          }
+        }
+        break;
+      }
+      case 'steering_inclusion': {
+        if (Array.isArray(p.documents)) {
+          for (const sd of p.documents) {
+            if (!sd || typeof sd !== 'object') continue;
+            const key = String(sd.id || sd.displayName || '');
+            if (key && seenSteering.has(key)) continue;
+            if (key) seenSteering.add(key);
+            fixedSteeringTokens += estimateTokens(typeof sd.content === 'string' ? sd.content : '');
+          }
+        }
+        break;
+      }
+      case 'tombstone': {
+        const effId = typeof p.effectiveFromMessageId === 'string' ? p.effectiveFromMessageId : '';
+        if (p.kind === 'summarization') {
+          session.compactions++;
+          pendingCompacted = true;
+        }
+        if (effId) {
+          const idx = activeEntries.findIndex((e) => e.id === effId);
+          if (idx > 0) activeEntries.splice(0, idx);
+          else if (idx < 0 && p.kind === 'summarization') activeEntries.length = 0;
+        } else if (p.kind === 'summarization') {
+          activeEntries.length = 0;
+        }
+        break;
+      }
+      case 'sub_agent_start': {
+        const subId = typeof p.subSessionId === 'string' ? p.subSessionId : '';
+        if (subId) {
+          const name = typeof p.subAgentName === 'string' && p.subAgentName ? p.subAgentName : subId;
+          subagents.set(subId, { id: subId, name, status: 'running' });
+        }
+        break;
+      }
+      case 'sub_agent_complete': {
+        const subId = typeof p.subSessionId === 'string' ? p.subSessionId : '';
+        if (subId) {
+          const prev = subagents.get(subId);
+          const status = typeof p.status === 'string' ? p.status : 'success';
+          subagents.set(subId, { id: subId, name: prev ? prev.name : subId, status });
+        }
+        break;
+      }
       case 'turn_start': {
         flushSide();
         turn = turnFor(p.turnId || p.executionId, ts);
@@ -288,7 +536,13 @@ function parseSession(meta, jsonl, opts = {}) {
         break;
       }
       case 'assistant': {
-        if (typeof p.content === 'string') text += p.content;
+        const content = typeof p.content === 'string' ? p.content : '';
+        if (content) {
+          text += content;
+          const aTok = estimateTokens(content);
+          const isSummary = p.operationType === 'Summary' || typeof p.summaryKind === 'string';
+          activeEntries.push({ id: recId, cat: 'messages', sub: isSummary ? 'summary' : 'assistant', tokens: aTok });
+        }
         const mid = normalizeModelId(p.reasoningModelId);
         if (mid) model = mid;
         break;
@@ -298,15 +552,48 @@ function parseSession(meta, jsonl, opts = {}) {
         if (id && seenTools.has(id)) break;
         if (id) seenTools.add(id);
         session.toolCalls++;
-        text += (typeof p.toolName === 'string' ? p.toolName : '') + safeJson(p.args);
-        if (id && ts != null) toolStart.set(id, ts);
+        const toolName = typeof p.toolName === 'string' && p.toolName ? p.toolName : 'unknown';
+        const callStr = (typeof p.toolName === 'string' ? p.toolName : '') + safeJson(p.args);
+        text += callStr;
+        const cTok = estimateTokens(callStr);
+        const isMcp = isMcpToolPayload(p);
+        const cat = isMcp ? 'mcpTools' : toolName === 'memory' ? 'memory' : 'toolIO';
+        if (cTok > 0) activeEntries.push({ id: recId, cat, tokens: cTok });
+        const b = toolBucket(toolName);
+        b.count++;
+        b.tokens += cTok;
+        if (id) toolStart.set(id, { name: toolName, startTs: ts, isMcp });
         break;
       }
       case 'tool_result': {
-        const start = toolStart.get(p.toolCallId);
-        if (start != null && ts != null && ts >= start) {
-          intervals.push([start, ts]);
+        const info = toolStart.get(p.toolCallId);
+        let dur = typeof p.durationMs === 'number' && p.durationMs >= 0 ? p.durationMs : 0;
+        if (info) {
+          if (info.startTs != null && ts != null && ts >= info.startTs) {
+            intervals.push([info.startTs, ts]);
+            if (!dur) dur = ts - info.startTs;
+          }
           toolStart.delete(p.toolCallId);
+        }
+        const disclosed = p._meta?.kiro?.disclosedContext;
+        const rTok = estimateTokens(typeof p.content === 'string' ? p.content : '') + (Array.isArray(p.images) ? p.images.length * IMAGE_TOKENS : 0);
+        if (disclosed && disclosed.type === 'steering') {
+          const key = String(disclosed.uri || disclosed.displayName || recId);
+          if (!seenSteering.has(key)) {
+            seenSteering.add(key);
+            fixedSteeringTokens += rTok;
+          }
+        } else if (disclosed && disclosed.type === 'skill') {
+          if (rTok > 0) activeEntries.push({ id: recId, cat: 'skills', tokens: rTok });
+        } else if (rTok > 0) {
+          const cat = info?.isMcp ? 'mcpTools' : info?.name === 'memory' ? 'memory' : 'toolIO';
+          activeEntries.push({ id: recId, cat, tokens: rTok });
+        }
+        if (info) {
+          const b = toolBucket(info.name);
+          b.durationMs += dur;
+          b.tokens += rTok;
+          if (p.success === false || p.status === 'failed') b.errors++;
         }
         break;
       }
@@ -333,13 +620,33 @@ function parseSession(meta, jsonl, opts = {}) {
           }
         } else if (p.key === 'contextUsage') {
           const pct = typeof v.usagePercentage === 'number' && Number.isFinite(v.usagePercentage) ? v.usagePercentage : null;
-          pushMain(turnFor(p.executionId, ts), ts, pct, 'ok', null);
+          if (pct != null && v.estimated === true) {
+            if (session.contextPct != null && pct < session.contextPct * 0.75 && !pendingCompacted) {
+              session.compactions++;
+              pendingCompacted = true;
+            }
+          } else {
+            if (pct != null && pct > 0 && firstContextSnap == null && session.compactions === 0) {
+              firstContextSnap = { pct, visible: visibleActiveTokens() };
+            }
+            pushMain(turnFor(p.executionId, ts), ts, pct, 'ok', null);
+          }
           if (pct != null) session.contextPct = pct;
         }
         break;
       }
       case 'usage_summary': {
         const t = turnFor(p.turnId || p.executionId, ts);
+        if (p.contextBreakdown) {
+          const parsedCb = parseNativeContextBreakdown(p.contextBreakdown);
+          if (parsedCb) {
+            latestNativeBreakdown = parsedCb;
+            if (parsedCb.windowTokens) session.contextWindow = parsedCb.windowTokens;
+          }
+          if (p.contextBreakdown.compacted === true && session.compactions === 0) {
+            session.compactions = 1;
+          }
+        }
         if (!t) break;
         if (typeof p.elapsedTime === 'number' && Number.isFinite(p.elapsedTime)) t.elapsedMs = p.elapsedTime;
         const ids = stringArray(p.requestIds);
@@ -350,6 +657,10 @@ function parseSession(meta, jsonl, opts = {}) {
             // Request that never reported metering (e.g. cancelled mid-stream).
             pushMain(t, ts, null, p.status === 'aborted' ? 'cancelled' : 'unknown', ids[i]);
           }
+        }
+        if (p.throughput && typeof p.throughput === 'object' && t.requests.length === 1 && t.requests[0].durationMs == null) {
+          const streamMs = num(p.throughput.activeStreamingMs) || num(p.throughput.streamingMs);
+          if (streamMs > 0) t.requests[0].durationMs = Math.round(streamMs);
         }
         break;
       }
@@ -377,7 +688,56 @@ function parseSession(meta, jsonl, opts = {}) {
   session.updatedAt = candidates.length ? Math.max(...candidates) : null;
   if (!session.modelId) session.modelId = model;
 
+  if (latestNativeBreakdown) {
+    session.contextBreakdown = latestNativeBreakdown;
+  } else {
+    let user = 0;
+    let assistant = 0;
+    let summary = 0;
+    let toolIO = 0;
+    let skills = 0;
+    let mcpTools = 0;
+    let memory = fixedMemoryTokens;
+    let attached = fixedAttachedTokens;
+    for (const e of activeEntries) {
+      if (e.cat === 'messages') {
+        if (e.sub === 'user') user += e.tokens;
+        else if (e.sub === 'summary') summary += e.tokens;
+        else assistant += e.tokens;
+      } else if (e.cat === 'toolIO') toolIO += e.tokens;
+      else if (e.cat === 'skills') skills += e.tokens;
+      else if (e.cat === 'mcpTools') mcpTools += e.tokens;
+      else if (e.cat === 'memory') memory += e.tokens;
+      else if (e.cat === 'attached') attached += e.tokens;
+    }
+    session.contextBreakdown = {
+      source: 'estimated',
+      windowTokens: session.contextWindow,
+      firstPct: firstContextSnap ? firstContextSnap.pct : null,
+      firstVisibleTokens: firstContextSnap ? firstContextSnap.visible : 0,
+      messages: user + assistant + summary,
+      user,
+      assistant,
+      summary,
+      toolIO,
+      steering: fixedSteeringTokens,
+      skills,
+      mcpTools,
+      memory,
+      attached,
+      system: 0,
+      other: 0,
+    };
+  }
+
+  session.toolStats = [...toolAgg.values()]
+    .sort((a, b) => b.count - a.count || b.tokens - a.tokens || b.durationMs - a.durationMs)
+    .slice(0, TOP_TOOLS_LIMIT)
+    .map((x) => ({ ...x, durationMs: Math.round(x.durationMs) }));
+
+  session.subagentRefs = [...subagents.values()];
+
   return { session, rows };
 }
 
-module.exports = { PARSER_VERSION, parseSession, emptySession, normalizeModelId, toMs, unionMs };
+module.exports = { PARSER_VERSION, parseSession, emptySession, normalizeModelId, toMs, unionMs, parseNativeContextBreakdown };

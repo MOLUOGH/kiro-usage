@@ -20,12 +20,13 @@ Kiro IDE 的非官方本地用量与额度面板（原 Toys for Kiro）：看清
 
 ## 功能
 
-- **状态栏**：当前会话的上下文占用（≥ 75% 黄色警告、≥ 90% 红色提醒），搭配可切换的用量指标（当前会话 credits、今日累计 credits、或本周期额度占比）。悬停查看轮次、请求、工具调用、credits（含子智能体和辅助）、估算 token、首包延迟、模型和工具耗时、可见输出速度、今日与本周期汇总，以及 **用量面板 · 导出数据 · 设置** 快捷入口。
-- **概览**：请求数、估算 token、credits 和折算美元；用量热力图（每格 5 分钟到 1 天，随时间范围自动调整）；模型健康时间线；按模型的用量分布。
-- **请求**：逐条请求记录，可按模型、会话、状态筛选，显示上下文占用、首包延迟、耗时、错误类型、重试和回退。
-- **会话**：会话列表和单个会话的完整统计，支持按标题/工作区/模型搜索以及仅看当前工作区。
+- **双状态栏矢量浮窗**：默认采用双状态栏项布局（`split`，也可切回 `compact` 单项）：左侧独立显示当前会话上下文占用（≥ 75% 黄色警告、≥ 90% 红色提醒，悬停展示彩色分段进度条 SVG、各组成项占比、压缩次数与子智能体列表），右侧显示实时/最近速率 `tok/s` 与可切换用量指标（当前会话 credits、今日累计 credits 或本周期额度占比，悬停展示会话统计与近 14 次请求吞吐平滑曲线），并附带 **用量面板 | 导出数据 | 设置** 快捷入口。
+- **概览**：请求数、估算 token、credits 和折算美元费用；覆盖 9 种时间范围（本周期、今天、昨天、24 小时、本周、7 天、本月、30 天、全部）的用量热力图；模型健康与速率时间线；按模型的用量分布与高频工具调用排行。
+- **请求**：逐条请求记录，可按模型、会话、状态筛选，显示上下文占用、首包延迟、耗时、速率、错误类型、重试、回退、压缩轮次标记，并支持一键复制脱敏诊断摘要。
+- **会话**：会话列表搜索与当前工作区过滤，点击展开双栏遥测详情（交互式上下文结构分段条、最近吞吐趋势曲线、首包延迟 P95、自动审批次数、防重复计费的子智能体树与主从合并总计、会话高频工具统计）。
 - **额度**：套餐、本周期已用和上限、日均消耗与周期末用量预测、奖励额度、重置时间、本机每日 credits。
-- **数据导出**：支持将请求明细、会话汇总、每日用量导出为 CSV（UTF-8 BOM，Excel 可直接打开），或导出完整 JSON 报告。
+- **数据导出与本地格式**：支持将请求明细、会话汇总、每日用量导出为 CSV（UTF-8 BOM，Excel 可直接打开）或导出完整 JSON 报告；支持切换 `K/M/B` 与中文 `万/亿` 单位。
+- **内置分层设置与聊天框内嵌指标**：面板内置分类「设置」页；默认通过本机调试端口在 Kiro 聊天输入框旁注入实时速率胶囊与上下文结构浮窗（可随时一键关闭）。
 - **隐私开关**：可以只在内存里统计，不写磁盘。
 - **中英文界面**：默认跟随 Kiro 的显示语言，也可以在设置里指定。
 - 支持导入 Kiro 1.0 之前的旧格式会话。
@@ -114,13 +115,16 @@ Credits、上下文占用和 token 都从 Kiro 自己的会话文件计算，Kir
 | `toysForKiro.contextWindowTokens` | 1000000 | 上下文窗口大小，用于把占用百分比换算成 token |
 | `toysForKiro.modelContextWindows` | `{}` | 按模型覆盖窗口大小 |
 | `toysForKiro.creditPriceUsd` | 0 | 每 credit 的美元价格，0 表示用超额单价 |
+| `toysForKiro.tokenUnit` | compact | Token 进位单位：`compact`（`K/M/B`）或 `zh`（`万/亿`） |
 | `toysForKiro.importLegacySessions` | true | 导入并显示 1.0 之前的旧格式会话 |
 | `toysForKiro.storage.mode` | disk | `disk` 保存索引；`memory` 只在内存里统计，不写入磁盘 |
 | `toysForKiro.storage.retentionDays` | 0 | 延迟和错误记录保留天数，0 表示永久 |
 | `toysForKiro.statusBar.enabled` | true | 显示状态栏项 |
+| `toysForKiro.statusBar.layout` | split | 状态栏布局：`split` 双项独立悬停，`compact` 单项合并 |
 | `toysForKiro.statusBar.mode` | session | 状态栏显示模式：`session` 当前会话 credits，`today` 今日累计 credits，`cycle` 本周期额度占比 |
+| `toysForKiro.experimental.chatOverlay` | true | 实验性（默认开启）：通过本机调试端口在 Kiro 聊天输入框旁注入实时速率胶囊与上下文结构浮窗 |
 | `toysForKiro.refreshIntervalSeconds` | 5 | 扫描间隔（秒） |
-| `toysForKiro.defaultRange` | cycle | 面板默认时间范围 |
+| `toysForKiro.defaultRange` | cycle | 面板默认时间范围（`cycle`、`today`、`yesterday`、`24h`、`week`、`7d`、`month`、`30d`、`all`） |
 
 命令和设置项的名称跟随 Kiro 的显示语言；`toysForKiro.language` 控制面板、状态栏和弹窗。
 

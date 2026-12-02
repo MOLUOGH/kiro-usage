@@ -6,7 +6,7 @@ const crypto = require('crypto');
 
 /**
  * @typedef {{ view?: string, range?: string | null, sessionId?: string | null }} OpenOptions
- * @typedef {{ buildPayload: (msg: any) => any, refresh: () => Promise<void>, exportData: (opts?: any) => Promise<any>, openSettings: () => Promise<any>, defaultRange: () => string, lang: () => 'zh' | 'en' }} PanelHost
+ * @typedef {{ buildPayload: (msg: any) => any, refresh: () => Promise<void>, exportData: (opts?: any) => Promise<any>, openNativeSettings: () => Promise<any>, updateSetting: (key: string, value: unknown) => Promise<any>, resetSettings: () => Promise<any>, runCommand: (id: string) => Promise<any>, openExternal: (url: string) => Promise<any>, copyText: (text: string) => Promise<any>, rememberRange: (range: string) => void, defaultRange: () => string, lang: () => 'zh' | 'en' }} PanelHost
  */
 
 class DashboardPanel {
@@ -114,6 +114,35 @@ class DashboardPanel {
           this.post({ type: 'error', seq: m.seq, message: e instanceof Error ? e.message : String(e) });
         }
         break;
+      case 'setRange':
+        if (typeof m.range === 'string' && m.range) this.host.rememberRange(m.range);
+        break;
+      case 'updateSetting':
+        if (typeof m.key === 'string' && m.key) {
+          await this.host.updateSetting(m.key, m.value);
+          this.post({ type: 'changed' });
+        }
+        break;
+      case 'resetSettings':
+        await this.host.resetSettings();
+        this.post({ type: 'changed' });
+        break;
+      case 'nativeSettings':
+        await this.host.openNativeSettings();
+        break;
+      case 'runCommand':
+        if (m.command === 'toysForKiro.rebuildIndex' || m.command === 'toysForKiro.clearData') {
+          await this.host.runCommand(m.command);
+        }
+        break;
+      case 'openExternal':
+        if (typeof m.url === 'string' && /^https:\/\//i.test(m.url)) {
+          await this.host.openExternal(m.url);
+        }
+        break;
+      case 'copy':
+        if (typeof m.text === 'string' && m.text) await this.host.copyText(m.text);
+        break;
       case 'refresh':
         await this.host.refresh();
         this.post({ type: 'changed' });
@@ -122,7 +151,7 @@ class DashboardPanel {
         await this.host.exportData(m);
         break;
       case 'settings':
-        await this.host.openSettings();
+        this.post({ type: 'navigate', view: 'settings' });
         break;
       default:
         break;

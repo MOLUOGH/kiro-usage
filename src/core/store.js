@@ -22,6 +22,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   workspaces TEXT,
   model_id TEXT,
   agent_mode TEXT,
+  parent_session_id TEXT,
+  created_reason TEXT,
   created_at INTEGER,
   updated_at INTEGER,
   status TEXT,
@@ -29,11 +31,17 @@ CREATE TABLE IF NOT EXISTS sessions (
   credits_delegated REAL NOT NULL DEFAULT 0,
   credits_aux REAL NOT NULL DEFAULT 0,
   context_pct REAL,
+  context_window INTEGER,
+  compactions INTEGER NOT NULL DEFAULT 0,
+  auto_approvals INTEGER NOT NULL DEFAULT 0,
   turns INTEGER NOT NULL DEFAULT 0,
   user_messages INTEGER NOT NULL DEFAULT 0,
   tool_calls INTEGER NOT NULL DEFAULT 0,
   tool_time_ms INTEGER NOT NULL DEFAULT 0,
-  turn_time_ms INTEGER NOT NULL DEFAULT 0
+  turn_time_ms INTEGER NOT NULL DEFAULT 0,
+  context_breakdown TEXT,
+  tool_stats TEXT,
+  subagent_refs TEXT
 );
 CREATE TABLE IF NOT EXISTS session_requests (
   session_id TEXT NOT NULL,
@@ -49,6 +57,7 @@ CREATE TABLE IF NOT EXISTS session_requests (
   est_output_tokens INTEGER,
   duration_ms INTEGER,
   status TEXT,
+  compacted INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (session_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_sr_request ON session_requests(request_id);
@@ -71,11 +80,43 @@ CREATE INDEX IF NOT EXISTS idx_lr_conv ON log_requests(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_lr_ts ON log_requests(ts);
 `;
 
+/** @type {Array<[string, string]>} */
+const SESSION_MIGRATIONS = [
+  ['parent_session_id', 'TEXT'],
+  ['created_reason', 'TEXT'],
+  ['context_window', 'INTEGER'],
+  ['compactions', 'INTEGER NOT NULL DEFAULT 0'],
+  ['auto_approvals', 'INTEGER NOT NULL DEFAULT 0'],
+  ['context_breakdown', 'TEXT'],
+  ['tool_stats', 'TEXT'],
+  ['subagent_refs', 'TEXT'],
+];
+
+/** @type {Array<[string, string]>} */
+const REQUEST_MIGRATIONS = [['compacted', 'INTEGER NOT NULL DEFAULT 0']];
+
 const SESSION_COLS = `id, source, title, workspaces, model_id AS modelId, agent_mode AS agentMode,
+  parent_session_id AS parentSessionId, created_reason AS createdReason,
   created_at AS createdAt, updated_at AS updatedAt, status,
   credits_main AS creditsMain, credits_delegated AS creditsDelegated, credits_aux AS creditsAux,
-  context_pct AS contextPct, turns, user_messages AS userMessages, tool_calls AS toolCalls,
-  tool_time_ms AS toolTimeMs, turn_time_ms AS turnTimeMs`;
+  context_pct AS contextPct, context_window AS contextWindow,
+  compactions, auto_approvals AS autoApprovals,
+  turns, user_messages AS userMessages, tool_calls AS toolCalls,
+  tool_time_ms AS toolTimeMs, turn_time_ms AS turnTimeMs,
+  context_breakdown AS contextBreakdown, tool_stats AS toolStats, subagent_refs AS subagentRefs`;
+
+/**
+ * Add any newly introduced columns to an on-disk database from an earlier version.
+ * @param {any} db
+ * @param {string} table
+ * @param {Array<[string, string]>} defs
+ */
+function ensureColumns(db, table, defs) {
+  const cols = new Set(db.prepare(`PRAGMA table_info("${table}")`).all().map((/** @type {any} */ r) => r.name));
+  for (const [col, ddl] of defs) {
+    if (!cols.has(col)) db.exec(`ALTER TABLE "${table}" ADD COLUMN "${col}" ${ddl}`);
+  }
+}
 
 /** SQLite cannot bind undefined, booleans or NaN. @param {unknown} v */
 function b(v) {
@@ -85,16 +126,29 @@ function b(v) {
   return /** @type {any} */ (v);
 }
 
+/** @param {unknown} raw @param {any} fallback */
+function parseJsonCol(raw, fallback) {
+  if (typeof raw !== 'string' || !raw) return fallback;
+  try {
+    const v = JSON.parse(raw);
+    return v ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 /** @param {any} row */
 function sessionFromRow(row) {
   if (!row) return null;
-  let workspaces = [];
-  try {
-    workspaces = row.workspaces ? JSON.parse(row.workspaces) : [];
-  } catch {
-    /* ignore */
-  }
-  return { ...row, workspaces };
+  return {
+    ...row,
+    workspaces: parseJsonCol(row.workspaces, []),
+    contextBreakdown: parseJsonCol(row.contextBreakdown, null),
+    toolStats: parseJsonCol(row.toolStats, []),
+    subagentRefs: parseJsonCol(row.subagentRefs, []),
+    compactions: Number(row.compactions) || 0,
+    autoApprovals: Number(row.autoApprovals) || 0,
+  };
 }
 
 const MEMORY = ':memory:';
@@ -135,6 +189,8 @@ class Store {
     this.db = new DatabaseSync(dbPath);
     if (!this.inMemory) this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
     this.db.exec(SCHEMA);
+    ensureColumns(this.db, 'sessions', SESSION_MIGRATIONS);
+    ensureColumns(this.db, 'session_requests', REQUEST_MIGRATIONS);
   }
 
   /** @param {string} file */
@@ -231,24 +287,61 @@ class Store {
   replaceSession(s, rows) {
     this.transaction(() => {
       this.prep(
-        `INSERT OR REPLACE INTO sessions (id, source, title, workspaces, model_id, agent_mode, created_at, updated_at, status,
-          credits_main, credits_delegated, credits_aux, context_pct, turns, user_messages, tool_calls, tool_time_ms, turn_time_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR REPLACE INTO sessions (id, source, title, workspaces, model_id, agent_mode,
+          parent_session_id, created_reason, created_at, updated_at, status,
+          credits_main, credits_delegated, credits_aux, context_pct, context_window,
+          compactions, auto_approvals, turns, user_messages, tool_calls, tool_time_ms, turn_time_ms,
+          context_breakdown, tool_stats, subagent_refs)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
-        s.id, s.source, b(s.title), JSON.stringify(s.workspaces || []), b(s.modelId), b(s.agentMode),
-        b(s.createdAt), b(s.updatedAt), b(s.status), b(s.creditsMain) ?? 0, b(s.creditsDelegated) ?? 0,
-        b(s.creditsAux) ?? 0, b(s.contextPct), s.turns, s.userMessages, s.toolCalls,
-        Math.round(s.toolTimeMs), Math.round(s.turnTimeMs),
+        s.id,
+        s.source,
+        b(s.title),
+        JSON.stringify(s.workspaces || []),
+        b(s.modelId),
+        b(s.agentMode),
+        b(s.parentSessionId),
+        b(s.createdReason),
+        b(s.createdAt),
+        b(s.updatedAt),
+        b(s.status),
+        b(s.creditsMain) ?? 0,
+        b(s.creditsDelegated) ?? 0,
+        b(s.creditsAux) ?? 0,
+        b(s.contextPct),
+        b(s.contextWindow),
+        b(s.compactions) ?? 0,
+        b(s.autoApprovals) ?? 0,
+        s.turns,
+        s.userMessages,
+        s.toolCalls,
+        Math.round(s.toolTimeMs),
+        Math.round(s.turnTimeMs),
+        s.contextBreakdown ? JSON.stringify(s.contextBreakdown) : null,
+        s.toolStats && s.toolStats.length ? JSON.stringify(s.toolStats) : null,
+        s.subagentRefs && s.subagentRefs.length ? JSON.stringify(s.subagentRefs) : null,
       );
       this.prep('DELETE FROM session_requests WHERE session_id = ?').run(s.id);
       const ins = this.prep(
         `INSERT INTO session_requests (session_id, seq, kind, turn_id, request_id, ts, model_id, context_pct, credits,
-          est_input_tokens, est_output_tokens, duration_ms, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          est_input_tokens, est_output_tokens, duration_ms, status, compacted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       rows.forEach((r, i) => {
         ins.run(
-          s.id, i, r.kind, b(r.turnId), b(r.requestId), b(r.ts), b(r.modelId), b(r.contextPct), b(r.credits),
-          b(r.estInputTokens), b(r.estOutputTokens), b(r.durationMs), b(r.status),
+          s.id,
+          i,
+          r.kind,
+          b(r.turnId),
+          b(r.requestId),
+          b(r.ts),
+          b(r.modelId),
+          b(r.contextPct),
+          b(r.credits),
+          b(r.estInputTokens),
+          b(r.estOutputTokens),
+          b(r.durationMs),
+          b(r.status),
+          b(r.compacted) ?? 0,
         );
       });
     });
@@ -265,8 +358,18 @@ class Store {
       );
       for (const r of rows) {
         ins.run(
-          r.requestId, b(r.ts), b(r.conversationId), b(r.modelId), b(r.outcome), b(r.errorType),
-          b(r.firstEventMs), b(r.firstVisibleMs), b(r.durationMs), b(r.isRetry), b(r.isFallback), b(r.attempt),
+          r.requestId,
+          b(r.ts),
+          b(r.conversationId),
+          b(r.modelId),
+          b(r.outcome),
+          b(r.errorType),
+          b(r.firstEventMs),
+          b(r.firstVisibleMs),
+          b(r.durationMs),
+          b(r.isRetry),
+          b(r.isFallback),
+          b(r.attempt),
         );
       }
     });
@@ -279,6 +382,15 @@ class Store {
    */
   pruneLogRequests(beforeTs) {
     return Number(this.prep('DELETE FROM log_requests WHERE ts < ?').run(beforeTs).changes) || 0;
+  }
+
+  /**
+   * Count logged classifier calls per conversation ID (used alongside inline classifierApproved flags).
+   * @param {string} sessionId
+   */
+  countClassifierCalls(sessionId) {
+    const row = this.prep("SELECT COUNT(*) AS n FROM log_requests WHERE conversation_id = ? AND model_id = 'permission-classifier'").get(sessionId);
+    return row && typeof row.n === 'number' ? row.n : 0;
   }
 
   /** Drop everything derived from session files (keeps log rows, which may no longer exist on disk). */
@@ -320,7 +432,7 @@ class Store {
               sr.est_output_tokens AS estOutputTokens, COALESCE(lr.duration_ms, sr.duration_ms) AS durationMs,
               lr.first_event_ms AS firstEventMs, lr.first_visible_ms AS firstVisibleMs, lr.outcome,
               lr.error_type AS errorType, lr.is_retry AS isRetry, lr.is_fallback AS isFallback,
-              sr.status, s.source, s.title AS sessionTitle
+              sr.status, sr.compacted, s.source, s.title AS sessionTitle, s.context_window AS sessionWindow
          FROM session_requests sr
          JOIN sessions s ON s.id = sr.session_id
          LEFT JOIN log_requests lr ON sr.request_id IS NOT NULL AND lr.request_id = sr.request_id
@@ -331,10 +443,11 @@ class Store {
       `SELECT lr.conversation_id AS sessionId, lr.request_id AS requestId, lr.ts, lr.model_id AS modelId,
               lr.duration_ms AS durationMs, lr.first_event_ms AS firstEventMs, lr.first_visible_ms AS firstVisibleMs,
               lr.outcome, lr.error_type AS errorType, lr.is_retry AS isRetry, lr.is_fallback AS isFallback,
-              s.source, s.title AS sessionTitle
+              s.source, s.title AS sessionTitle, s.context_window AS sessionWindow
          FROM log_requests lr
          JOIN sessions s ON s.id = lr.conversation_id
         WHERE NOT EXISTS (SELECT 1 FROM session_requests sr WHERE sr.request_id = lr.request_id)
+          AND (lr.model_id IS NULL OR lr.model_id != 'permission-classifier')
           AND lr.ts >= ? AND lr.ts < ?${byConv}`,
     ).all(...sessionParams);
     return { sessionRows, logRows };

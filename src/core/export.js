@@ -59,6 +59,7 @@ function buildExportRequests(enrichedRows, { price, filters = {}, sessionWorkspa
 
   return filtered.map((r) => {
     const credits = r.creditsKnown || r.kind !== 'main' ? round(r.credits, 6) : null;
+    const usd = credits != null ? round(credits * price, 6) : null;
     return {
       ts: r.ts ?? null,
       timeUtc: iso(r.ts),
@@ -72,11 +73,12 @@ function buildExportRequests(enrichedRows, { price, filters = {}, sessionWorkspa
       errorType: r.errorType ?? null,
       isRetry: !!r.isRetry,
       isFallback: !!r.isFallback,
+      compacted: !!r.compacted,
       contextPct: round(r.contextPct, 4),
       estInputTokens: r.kind === 'main' ? Math.round(r.inputTokens || 0) : null,
       estOutputTokens: r.kind === 'main' ? Math.round(r.outputTokens || 0) : null,
       credits,
-      usd: credits != null ? round(credits * price, 6) : null,
+      usd,
       ttftMs: r.firstEventMs ?? null,
       durationMs: r.durationMs ?? null,
       speedTokPerSec: round(r.speed, 2),
@@ -100,6 +102,7 @@ function requestsToCsv(items) {
     'errorType',
     'isRetry',
     'isFallback',
+    'compacted',
     'contextPct',
     'estInputTokens',
     'estOutputTokens',
@@ -143,8 +146,10 @@ function buildExportSessions(sessions, allRows, { range, price, settings, query 
     .map((s) => {
       const st = a.buildSessionStats(s, bySession.get(s.id) || [], { price, settings });
       const c = st.credits;
+      const usd = c ? round(c.usd, 6) : null;
       return {
         sessionId: st.id,
+        parentSessionId: st.parentSessionId,
         title: displayTitle(st) || null,
         workspace: st.workspace,
         source: st.source,
@@ -152,19 +157,23 @@ function buildExportSessions(sessions, allRows, { range, price, settings, query 
         turns: st.turns,
         requests: st.requests,
         toolCalls: st.toolCalls,
+        compactions: st.compactions,
+        autoApprovals: st.autoApprovals,
         creditsMain: c ? round(c.main, 6) : null,
         creditsDelegated: c ? round(c.delegated, 6) : null,
         creditsAux: c ? round(c.aux, 6) : null,
         creditsTotal: c ? round(c.total, 6) : null,
-        usd: c ? round(c.usd, 6) : null,
+        usd,
         estInputTokens: Math.round(st.tokens.input),
         estOutputTokens: Math.round(st.tokens.output),
         estTotalTokens: Math.round(st.tokens.total),
         contextPct: round(st.context.pct, 4),
         avgTtftMs: st.timing.avgTtftMs != null ? Math.round(st.timing.avgTtftMs) : null,
+        p95TtftMs: st.timing.p95TtftMs != null ? Math.round(st.timing.p95TtftMs) : null,
         modelTimeMs: st.timing.modelTimeMs != null ? Math.round(st.timing.modelTimeMs) : null,
         toolTimeMs: st.timing.toolTimeMs != null ? Math.round(st.timing.toolTimeMs) : null,
         avgSpeedTokPerSec: round(st.speed.avg, 2),
+        peakSpeedTokPerSec: round(st.speed.peak, 2),
         okCount: st.outcomes.ok,
         errorCount: st.outcomes.error,
         cancelledCount: st.outcomes.cancelled,
@@ -180,6 +189,7 @@ function buildExportSessions(sessions, allRows, { range, price, settings, query 
 function sessionsToCsv(items) {
   const headers = [
     'sessionId',
+    'parentSessionId',
     'title',
     'workspace',
     'source',
@@ -187,6 +197,8 @@ function sessionsToCsv(items) {
     'turns',
     'requests',
     'toolCalls',
+    'compactions',
+    'autoApprovals',
     'creditsMain',
     'creditsDelegated',
     'creditsAux',
@@ -197,9 +209,11 @@ function sessionsToCsv(items) {
     'estTotalTokens',
     'contextPct',
     'avgTtftMs',
+    'p95TtftMs',
     'modelTimeMs',
     'toolTimeMs',
     'avgSpeedTokPerSec',
+    'peakSpeedTokPerSec',
     'okCount',
     'errorCount',
     'cancelledCount',
@@ -224,12 +238,13 @@ function buildExportDaily(daily, { price, utc = false }) {
       ? `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())}`
       : `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
     const credits = round(d.credits, 6) ?? 0;
+    const usd = round(credits * price, 6) ?? 0;
     return {
       date,
       timezone: utc ? 'UTC' : 'local',
       requests: d.requests,
       credits,
-      usd: round(credits * price, 6) ?? 0,
+      usd,
     };
   });
 }

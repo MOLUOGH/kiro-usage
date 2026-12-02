@@ -56,7 +56,7 @@ test('CSV and export builders escape special characters and preserve totals', ()
   const settings = { contextWindowTokens: 1_000_000, modelContextWindows: {} };
   const rows = a.enrichRows(
     [
-      { sessionId: 's1', sessionTitle: 'Fix "bug", fast', kind: 'main', ts: Date.parse('2026-11-10T12:00:00Z'), modelId: 'claude-opus-5.5', outcome: 'ok', contextPct: 5, credits: 1.25, estOutputTokens: 100, firstEventMs: 500, durationMs: 2500 },
+      { sessionId: 's1', sessionTitle: 'Fix "bug", fast', kind: 'main', ts: Date.parse('2026-11-10T12:00:00Z'), modelId: 'claude-opus-5.5', outcome: 'ok', contextPct: 5, credits: 1.25, estOutputTokens: 100, firstEventMs: 500, durationMs: 2500, compacted: true },
       { sessionId: 's1', sessionTitle: 'Fix "bug", fast', kind: 'aux', ts: Date.parse('2026-11-10T12:00:05Z'), credits: 0.05 },
     ],
     settings,
@@ -65,16 +65,19 @@ test('CSV and export builders escape special characters and preserve totals', ()
   assert.equal(reqItems.length, 2);
   assert.equal(reqItems[1].credits, 1.25);
   assert.equal(reqItems[1].usd, 0.05);
+  assert.equal('cny' in reqItems[1], false);
+  assert.equal(reqItems[1].compacted, true);
   assert.equal(reqItems[0].kind, 'aux');
   const reqCsv = exp.requestsToCsv(reqItems);
   assert.match(reqCsv, /"Fix ""bug"", fast"/);
+  assert.match(reqCsv, /,credits,usd,ttftMs,/);
 
   // When a model/outcome filter is active, credit-only aux rows are excluded.
   const filteredReqs = exp.buildExportRequests(rows, { price: 0.04, filters: { outcome: 'ok' } });
   assert.equal(filteredReqs.length, 1);
 
   const sessions = [
-    { id: 's1', source: 'v1', title: 'Fix "bug", fast', workspaces: ['/work/app'], modelId: 'claude-opus-5.5', createdAt: 1000, updatedAt: Date.parse('2026-11-10T12:00:05Z'), creditsMain: 1.25, creditsDelegated: 0, creditsAux: 0.05, contextPct: 5, turns: 1, toolCalls: 2, toolTimeMs: 300, turnTimeMs: 3000 },
+    { id: 's1', source: 'v1', title: 'Fix "bug", fast', workspaces: ['/work/app'], modelId: 'claude-opus-5.5', createdAt: 1000, updatedAt: Date.parse('2026-11-10T12:00:05Z'), creditsMain: 1.25, creditsDelegated: 0, creditsAux: 0.05, contextPct: 5, compactions: 1, autoApprovals: 2, turns: 1, toolCalls: 2, toolTimeMs: 300, turnTimeMs: 3000 },
   ];
   const sessItems = exp.buildExportSessions(sessions, rows, {
     range: { key: 'all', label: 'range.all', from: 0, to: Date.now() + 1 },
@@ -84,6 +87,9 @@ test('CSV and export builders escape special characters and preserve totals', ()
   assert.equal(sessItems.length, 1);
   assert.equal(sessItems[0].creditsTotal, 1.3);
   assert.equal(sessItems[0].usd, 0.052);
+  assert.equal('cny' in sessItems[0], false);
+  assert.equal(sessItems[0].compactions, 1);
+  assert.equal(sessItems[0].autoApprovals, 2);
   assert.match(exp.sessionsToCsv(sessItems), /claude-opus-5\.5/);
 
   // legacy:unlinked uses the localized fallback title for both filtering and export.

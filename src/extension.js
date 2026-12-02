@@ -10,8 +10,10 @@ const { resolveKiroPaths, userDataDirFromGlobalStorage } = require('./core/paths
 const { Ingestor } = require('./core/ingest');
 const { buildPayload, buildStatusData, buildExportContent } = require('./core/views');
 const { SessionStatusBar } = require('./statusBar');
+const { ChatOverlayManager } = require('./chatOverlay');
 const { DashboardPanel } = require('./panel');
 const i18n = require('../media/i18n');
+const pkg = require('../package.json');
 
 const QUOTA_INTERVAL_MS = 60_000;
 const PANEL_NOTIFY_MIN_MS = 5_000;
@@ -19,7 +21,23 @@ const PRUNE_INTERVAL_MS = 3_600_000;
 const DB_FILE = 'toys-for-kiro.db';
 const EXTENSION_ID = 'moluogh.toys-for-kiro';
 
-function openSettings() {
+const SETTING_KEYS = new Set([
+  'language',
+  'contextWindowTokens',
+  'creditPriceUsd',
+  'tokenUnit',
+  'importLegacySessions',
+  'storage.mode',
+  'storage.retentionDays',
+  'statusBar.enabled',
+  'statusBar.layout',
+  'statusBar.mode',
+  'refreshIntervalSeconds',
+  'defaultRange',
+  'experimental.chatOverlay',
+]);
+
+function openNativeSettings() {
   return vscode.commands.executeCommand('workbench.action.openSettings', `@ext:${EXTENSION_ID}`);
 }
 
@@ -28,24 +46,31 @@ function isPlainOptions(v) {
   return Boolean(v && typeof v === 'object' && !Array.isArray(v) && !('scheme' in v) && !('fsPath' in v));
 }
 
-/** @returns {import('./core/views').Settings & { storageMode: 'disk' | 'memory', retentionDays: number, statusBarEnabled: boolean, statusBarMode: 'session' | 'today' | 'cycle', refreshIntervalSeconds: number, lang: 'zh' | 'en' }} */
+/** @returns {import('./core/views').Settings & { rawLanguage: string, storageMode: 'disk' | 'memory', retentionDays: number, statusBarEnabled: boolean, statusBarMode: 'session' | 'today' | 'cycle', statusBarLayout: 'split' | 'compact', chatOverlay: boolean, refreshIntervalSeconds: number, lang: 'zh' | 'en' }} */
 function readSettings() {
   const c = vscode.workspace.getConfiguration('toysForKiro');
   const windows = c.get('modelContextWindows', {});
   const rawMode = String(c.get('statusBar.mode', 'session'));
   const statusBarMode = rawMode === 'today' || rawMode === 'cycle' ? rawMode : 'session';
+  const statusBarLayout = c.get('statusBar.layout', 'split') === 'compact' ? 'compact' : 'split';
+  const tokenUnit = c.get('tokenUnit', 'compact') === 'zh' ? 'zh' : 'compact';
+  const rawLanguage = String(c.get('language', 'auto'));
   return {
+    rawLanguage,
     contextWindowTokens: Number(c.get('contextWindowTokens', 1_000_000)) || 1_000_000,
     modelContextWindows: windows && typeof windows === 'object' ? /** @type {Record<string, number>} */ (windows) : {},
     creditPriceUsd: Number(c.get('creditPriceUsd', 0)) || 0,
+    tokenUnit,
     importLegacySessions: c.get('importLegacySessions', true) !== false,
     defaultRange: String(c.get('defaultRange', 'cycle')),
     storageMode: c.get('storage.mode', 'disk') === 'memory' ? 'memory' : 'disk',
     retentionDays: Math.max(0, Math.floor(Number(c.get('storage.retentionDays', 0)) || 0)),
     statusBarEnabled: c.get('statusBar.enabled', true) !== false,
     statusBarMode,
+    statusBarLayout,
+    chatOverlay: c.get('experimental.chatOverlay', true) !== false,
     refreshIntervalSeconds: Math.min(300, Math.max(2, Number(c.get('refreshIntervalSeconds', 5)) || 5)),
-    lang: i18n.resolveLang(String(c.get('language', 'auto')), vscode.env?.language),
+    lang: i18n.resolveLang(rawLanguage, vscode.env?.language),
   };
 }
 
@@ -78,9 +103,13 @@ class App {
     this.log = log;
     this.settings = settings;
     const paths = resolveKiroPaths({ userDataDir: userDataDirFromGlobalStorage(context.globalStorageUri.fsPath) });
+    this.paths = paths;
     log.info(`Kiro data: sessions=${paths.sessionsDir} logs=${paths.logsDir}; storage=${settings.storageMode}`);
     this.ingestor = new Ingestor({ store, paths, log: (m) => log.warn(m) });
     this.statusBar = new SessionStatusBar();
+    this.chatOverlay = new ChatOverlayManager({ paths, log: (m) => log.warn(m) });
+    /** @type {string | null} */
+    this.lastSelectedRange = null;
     /** @type {Promise<any> | null} */
     this.running = null;
     this.lastQuotaAt = 0;
@@ -92,7 +121,13 @@ class App {
   }
 
   start() {
-    this.ready = this.tick({ legacy: this.settings.importLegacySessions, force: true });
+    this.ready = this.tick({ legacy: this.settings.importLegacySessions, force: true }).then(async () => {
+      if (this.settings.chatOverlay && !this.disposed) {
+        const folders = (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath);
+        const data = buildStatusData(this.store, this.settings, folders);
+        await this.chatOverlay.setEnabled(true, data, this.settings.lang);
+      }
+    });
     this.schedule();
     return this.ready;
   }
@@ -100,6 +135,17 @@ class App {
   schedule() {
     if (this.timer) clearInterval(this.timer);
     this.timer = setInterval(() => void this.tick({}), this.settings.refreshIntervalSeconds * 1000);
+  }
+
+  /** @param {string} range */
+  rememberRange(range) {
+    this.lastSelectedRange = range;
+    if (!this.store.closed) this.store.setKv('preferredRange', range);
+  }
+
+  preferredRange() {
+    const saved = this.lastSelectedRange || (!this.store.closed ? this.store.getKv('preferredRange') : null);
+    return typeof saved === 'string' && saved ? saved : this.settings.defaultRange;
   }
 
   /**
@@ -131,9 +177,12 @@ class App {
           if (this.ingestor.prune(this.settings.retentionDays, now) > 0) r.changed = true;
         }
         if (this.disposed) return;
-        if (r.changed || opts.force) {
-          this.updateStatusBar();
-          this.notifyPanel(!!opts.force);
+        if (r.changed || opts.force || (this.settings.chatOverlay && this.chatOverlay.getStatus() === 'waiting')) {
+          const data = this.updateStatusBar();
+          if (this.settings.chatOverlay) {
+            await this.chatOverlay.push(data, this.settings.lang);
+          }
+          if (r.changed || opts.force) this.notifyPanel(!!opts.force);
         }
       } catch (e) {
         this.log.error(e instanceof Error ? e : String(e));
@@ -157,19 +206,49 @@ class App {
   }
 
   updateStatusBar() {
-    if (!this.settings.statusBarEnabled) {
-      this.statusBar.hide();
-      return;
-    }
     const folders = (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath);
     const data = buildStatusData(this.store, this.settings, folders);
-    this.statusBar.update(data, this.settings.lang, this.settings.statusBarMode);
+    if (!this.settings.statusBarEnabled) {
+      this.statusBar.hide();
+      return data;
+    }
+    this.statusBar.update(data, this.settings.lang, this.settings.statusBarMode, this.settings.statusBarLayout);
+    return data;
   }
 
   /** @param {any} msg */
   buildPayload(msg) {
     const workspaceFolders = (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath);
-    return buildPayload(msg, { store: this.store, settings: this.settings, workspaceFolders });
+    return buildPayload(msg, {
+      store: this.store,
+      settings: this.settings,
+      version: pkg.version,
+      overlayStatus: this.chatOverlay.getStatus(),
+      workspaceFolders,
+    });
+  }
+
+  /**
+   * Update a single `toysForKiro.*` setting from the built-in Settings tab.
+   * @param {string} key
+   * @param {unknown} value
+   */
+  async updateSetting(key, value) {
+    if (!SETTING_KEYS.has(key)) return;
+    const cfg = vscode.workspace.getConfiguration('toysForKiro');
+    if (typeof cfg.update === 'function') {
+      const target = vscode.ConfigurationTarget ? vscode.ConfigurationTarget.Global : true;
+      await cfg.update(key, value, target);
+    }
+  }
+
+  async resetSettings() {
+    const cfg = vscode.workspace.getConfiguration('toysForKiro');
+    if (typeof cfg.update !== 'function') return;
+    const target = vscode.ConfigurationTarget ? vscode.ConfigurationTarget.Global : true;
+    for (const key of SETTING_KEYS) {
+      await cfg.update(key, undefined, target);
+    }
   }
 
   /**
@@ -321,15 +400,26 @@ class App {
       DashboardPanel.current?.setLang(this.settings.lang);
     }
     if (prev.defaultRange !== this.settings.defaultRange) {
+      this.lastSelectedRange = null;
+      if (!this.store.closed) this.store.setKv('preferredRange', null);
       DashboardPanel.current?.post({ type: 'navigate', range: this.settings.defaultRange });
     }
     if (prev.storageMode !== this.settings.storageMode) {
       await this.switchStorage(this.settings.storageMode);
       return;
     }
-    this.updateStatusBar();
+    const statusData = this.updateStatusBar();
+    if (prev.chatOverlay !== this.settings.chatOverlay) {
+      const st = await this.chatOverlay.setEnabled(this.settings.chatOverlay, statusData, this.settings.lang);
+      if (this.settings.chatOverlay && st === 'restart_required') {
+        void vscode.window.showInformationMessage(this.t('msg.overlayRestart'));
+      }
+    } else if (this.settings.chatOverlay) {
+      await this.chatOverlay.push(statusData, this.settings.lang);
+    }
     const legacy = !prev.importLegacySessions && this.settings.importLegacySessions;
     await this.runScan({ legacy, force: true });
+    DashboardPanel.current?.notifyChanged();
   }
 
   /** @param {string} key @param {Record<string, unknown>} [params] */
@@ -340,6 +430,7 @@ class App {
   dispose() {
     this.disposed = true;
     if (this.timer) clearInterval(this.timer);
+    this.chatOverlay.dispose();
     this.statusBar.dispose();
     this.store.close();
   }
@@ -373,8 +464,14 @@ function activate(context) {
     buildPayload: (/** @type {any} */ m) => app.buildPayload(m),
     refresh: () => app.refresh(),
     exportData: (/** @type {any} */ m) => app.exportData(m),
-    openSettings: () => openSettings(),
-    defaultRange: () => app.settings.defaultRange,
+    openNativeSettings: () => openNativeSettings(),
+    updateSetting: (/** @type {string} */ k, /** @type {unknown} */ v) => app.updateSetting(k, v),
+    resetSettings: () => app.resetSettings(),
+    runCommand: (/** @type {string} */ cmd) => vscode.commands.executeCommand(cmd),
+    openExternal: async (/** @type {string} */ url) => vscode.env?.openExternal?.(vscode.Uri.parse ? vscode.Uri.parse(url) : vscode.Uri.file(url)),
+    copyText: async (/** @type {string} */ s) => vscode.env?.clipboard?.writeText?.(s),
+    rememberRange: (/** @type {string} */ r) => app.rememberRange(r),
+    defaultRange: () => app.preferredRange(),
     lang: () => app.settings.lang,
   };
 
@@ -387,7 +484,9 @@ function activate(context) {
       const panel = DashboardPanel.current;
       return app.exportData(panel ? { view: panel.activeView, range: panel.activeRange } : {});
     }),
-    vscode.commands.registerCommand('toysForKiro.openSettings', () => openSettings()),
+    vscode.commands.registerCommand('toysForKiro.openSettings', () => {
+      DashboardPanel.show(context, host, { view: 'settings' });
+    }),
     vscode.commands.registerCommand('toysForKiro.refresh', () =>
       vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: app.t('msg.scanning') }, () => app.refresh()),
     ),
