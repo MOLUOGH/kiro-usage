@@ -229,7 +229,11 @@ a[data-action]:hover { text-decoration: underline; }
 .tag { margin-left: 6px; padding: 0 6px; border-radius: 4px; font-size: 0.8em; border: 1px solid var(--border); color: var(--muted); }
 .tag.compact-tag { border-color: color-mix(in srgb, var(--c-yellow) 50%, var(--border)); color: var(--c-yellow); }
 .tag.sub-tag { border-color: color-mix(in srgb, var(--c-purple) 50%, var(--border)); color: var(--c-purple); }
+.tag.env-tag { border-color: color-mix(in srgb, var(--c-blue) 52%, var(--border)); color: var(--c-blue); }
 .tag.bad-tag { border-color: color-mix(in srgb, var(--c-red) 50%, var(--border)); color: var(--c-red); }
+.budget-banner { margin-top: 8px; padding: 6px 10px; border-radius: 6px; font-size: 0.9em; font-weight: 500; font-variant-numeric: tabular-nums; }
+.budget-banner.warn { color: var(--c-yellow); background: color-mix(in srgb, var(--c-yellow) 12%, transparent); border: 1px solid color-mix(in srgb, var(--c-yellow) 40%, var(--border)); }
+.budget-banner.over { color: var(--c-red); background: color-mix(in srgb, var(--c-red) 13%, transparent); border: 1px solid color-mix(in srgb, var(--c-red) 42%, var(--border)); }
 .copy-btn {
   display: inline-flex;
   align-items: center;

@@ -25,10 +25,10 @@ An unofficial local usage & quota dashboard for Kiro IDE (formerly Toys for Kiro
 - **Dual status bar with inline SVG cards**: defaults to two side-by-side status bar items (`split`, or `compact` single item): **Context** on the left (highlights yellow at ≥ 75% and red at ≥ 90%, hovering pops up a multi-segment color breakdown bar, category tokens/%, compaction count, and subagent list) and **Speed & usage** on the right (`tok/s` paired with `session` credits, `today` credits, or `cycle` quota %, hovering pops up session stats and a 14-request **Recent throughput** curve), plus quick links to **Dashboard | Export | Settings**.
 - **Overview**: requests, estimated tokens, credits and their USD equivalent; a usage heatmap across 9 ranges (`cycle`, `today`, `yesterday`, `24h`, `week`, `7d`, `month`, `30d`, `all`); a model health & speed timeline; usage distribution donuts; and top tool calls.
 - **Requests**: every request, filterable by model, session and status, with context usage, time to first token, duration, speed, error type, retries, fallbacks, compaction badges, and one-click diagnostic copy.
-- **Sessions**: a session list with search (title, workspace, model), current-workspace filter, and a rich two-column telemetry view (interactive Context breakdown bar, Recent throughput spline, P95 TTFT, auto-approval count, linked **Subagents** with de-duplicated combined totals, and top tools).
-- **Quota**: plan, used and limit for this cycle, daily pace and end-of-cycle projection, bonus credits, reset time, and daily credits on this machine.
+- **Sessions**: a session list with search (title, workspace, model, environment), current-workspace filter (across local, WSL, Remote SSH, and Dev Container workspaces), environment badges (`WSL`, `SSH`, `Container`, `Cloud`), and a rich two-column telemetry view (interactive Context breakdown bar, Recent throughput spline, P95 TTFT, auto-approval count, linked **Subagents** with de-duplicated combined totals, and top tools).
+- **Quota & burn alerts**: plan, used and limit for this cycle, optional daily & per-session credit alert thresholds (tinting the chat pill and status bar at 80% / 100% without popups), daily pace and end-of-cycle projection, bonus credits, reset time, and daily credits on this machine.
 - **Data export & formatting**: export requests, sessions, or daily credits to CSV (UTF-8 BOM for Excel) or a full JSON report; switch offline between `K/M/B` and `万/亿` token units.
-- **Built-in Settings & chat input bar overlay**: configure everything inside the dashboard's categorized **Settings** tab; injects a live `tok/s` pill and Context breakdown popover into Kiro's chat composer by default via local CDP (can be toggled off anytime).
+- **Built-in Settings & chat input bar overlay**: configure everything inside the dashboard's categorized **Settings** tab; tracks your focused chat tab in real time, injects a live `tok/s` pill and Context breakdown popover into Kiro's chat composer by default via local CDP, and jumps straight to that session's detail card when clicked.
 - **Privacy switch**: keep statistics in memory only, with nothing written to disk.
 - **Chinese and English UI**: follows Kiro's display language by default; can be set explicitly.
 - Imports sessions in the pre-1.0 Kiro format.
@@ -117,6 +117,8 @@ Click the gear icon at the top right of the dashboard (or on the editor tab titl
 | `toysForKiro.contextWindowTokens` | 1000000 | Context window used to turn usage percentages into tokens |
 | `toysForKiro.modelContextWindows` | `{}` | Per-model context windows |
 | `toysForKiro.creditPriceUsd` | 0 | USD per credit; 0 uses the overage rate |
+| `toysForKiro.budget.dailyCredits` | 0 | Optional daily credit warning threshold (amber at 80%, red at 100%; 0 disables) |
+| `toysForKiro.budget.sessionCredits` | 0 | Optional per-session credit warning threshold including subagents (0 disables) |
 | `toysForKiro.tokenUnit` | compact | Token unit style: `compact` (`K/M/B`) or `zh` (`万/亿`) |
 | `toysForKiro.importLegacySessions` | true | Import and show pre-1.0 sessions |
 | `toysForKiro.storage.mode` | disk | `disk` keeps the index; `memory` keeps statistics in memory only |
@@ -132,8 +134,8 @@ Command and setting names follow Kiro's display language. `toysForKiro.language`
 
 ## Limitations
 
-- Primarily tested on Windows; macOS and Linux use Kiro's standard Electron user-data directories.
-- The "current session" is the most recently active session in the current workspace. With several sessions open, it may not be the one you are looking at.
+- Primarily tested on Windows (including WSL); macOS and Linux use Kiro's standard Electron user-data directories.
+- When a Kiro chat editor tab is open, the status bar and chat overlay follow the focused chat tab directly; in sidebar-only mode they fall back to the most recently active session in the current workspace.
 - Legacy sessions have no credits, and their input tokens are estimated once per run from the final context, so they read low.
 - For the turn in progress, request IDs are only written when the turn ends. Until then, latency data is matched to the log by time order.
 

@@ -2,7 +2,7 @@
   "name": "toys-for-kiro",
   "displayName": "Kiro Usage",
   "description": "Credits, quota & context usage stats. Local token, latency & cost dashboard for Kiro IDE (unofficial, offline). Kiro 用量、额度与上下文统计面板。",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "publisher": "moluogh",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -159,6 +159,18 @@
           "default": 0,
           "minimum": 0,
           "markdownDescription": "%config.creditPriceUsd%"
+        },
+        "toysForKiro.budget.dailyCredits": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "markdownDescription": "%config.budget.dailyCredits%"
+        },
+        "toysForKiro.budget.sessionCredits": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "markdownDescription": "%config.budget.sessionCredits%"
         },
         "toysForKiro.tokenUnit": {
           "type": "string",

@@ -12,6 +12,8 @@
   "config.contextWindowTokens": "把服务端返回的上下文占用百分比换算成 token 时使用的窗口大小。Kiro 不在本地保存模型窗口，默认按 1,000,000 计算。",
   "config.modelContextWindows": "按模型覆盖窗口大小，例如 `{ \"claude-opus-5.5\": 1000000 }`。",
   "config.creditPriceUsd": "每个 credit 折算的美元价格。`0` 表示使用额度接口返回的超额单价（目前是 $0.04）。",
+  "config.budget.dailyCredits": "可选的单日 credits 提醒阈值（`0` 表示关闭）。今日消耗达到 80% 时显示琥珀色提醒，达到 100% 时显示红色超支提醒。",
+  "config.budget.sessionCredits": "可选的单会话 credits 提醒阈值（`0` 表示关闭，含子智能体消耗）。单会话达到 80% 与 100% 时在状态栏、聊天框胶囊与会话列表变色提醒。",
   "config.tokenUnit": "状态栏与面板中 Token 数量的进位单位。",
   "config.tokenUnit.compact": "国际通用进位 (K / M / B)",
   "config.tokenUnit.zh": "中文计数进位 (万 / 亿)",

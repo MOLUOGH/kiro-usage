@@ -2,9 +2,10 @@
 'use strict';
 
 const { estimateTokens } = require('./estimate');
+const { parseRemoteWorkspace } = require('./paths');
 
 /** Bump when parsing rules change so stored sessions get re-parsed. */
-const PARSER_VERSION = 3;
+const PARSER_VERSION = 4;
 
 const EPS = 1e-9;
 const TYPE_RE = /"payload":\{"type":"([a-zA-Z_]+)"/;
@@ -69,6 +70,8 @@ const INTERESTING = new Set([
  * @typedef {object} SessionRecord
  * @property {string} id
  * @property {'v1' | 'legacy'} source
+ * @property {'local' | 'wsl' | 'ssh' | 'container' | 'cloud'} [env]
+ * @property {string | null} [envLabel]
  * @property {string} title
  * @property {string[]} workspaces
  * @property {string | null} modelId
@@ -182,6 +185,8 @@ function emptySession(id, source) {
   return {
     id,
     source,
+    env: 'local',
+    envLabel: null,
     title: '',
     workspaces: [],
     modelId: null,
@@ -267,7 +272,7 @@ function isMcpToolPayload(p) {
  * Parse one Kiro 1.x session (session.json + messages.jsonl).
  * @param {any} meta parsed session.json, or null
  * @param {string} jsonl messages.jsonl content
- * @param {{ sessionId?: string, mtimeMs?: number }} [opts]
+ * @param {{ sessionId?: string, mtimeMs?: number, envHint?: { env: 'wsl' | 'ssh' | 'container' | 'cloud', label?: string | null } | null }} [opts]
  * @returns {{ session: SessionRecord, rows: RequestRow[] }}
  */
 function parseSession(meta, jsonl, opts = {}) {
@@ -276,6 +281,22 @@ function parseSession(meta, jsonl, opts = {}) {
   session.title = typeof m.title === 'string' ? m.title : '';
   const ws = stringArray(m.workspacePaths);
   session.workspaces = ws.length ? ws : stringArray(m.rootPaths);
+  if (m.executionTarget && typeof m.executionTarget === 'object' && m.executionTarget.kind === 'cloud-sandbox') {
+    session.env = 'cloud';
+    session.envLabel = 'Cloud';
+  } else if (opts.envHint && opts.envHint.env) {
+    session.env = opts.envHint.env;
+    session.envLabel = opts.envHint.label || null;
+  } else {
+    for (const w of session.workspaces) {
+      const rem = parseRemoteWorkspace(w);
+      if (rem) {
+        session.env = rem.env;
+        session.envLabel = rem.envLabel;
+        break;
+      }
+    }
+  }
   session.modelId = normalizeModelId(m.modelId);
   session.agentMode = typeof m.agentMode === 'string' ? m.agentMode : null;
   session.parentSessionId = typeof m.parentSessionId === 'string' && m.parentSessionId ? m.parentSessionId : null;

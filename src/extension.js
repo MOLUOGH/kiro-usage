@@ -6,7 +6,7 @@ const fs = require('fs');
 const fsp = require('fs/promises');
 const os = require('os');
 const path = require('path');
-const { resolveKiroPaths, userDataDirFromGlobalStorage } = require('./core/paths');
+const { resolveKiroPaths, userDataDirFromGlobalStorage, extractWorkspaceFolders, resolveActiveTabSession } = require('./core/paths');
 const { Ingestor } = require('./core/ingest');
 const { buildPayload, buildStatusData, buildExportContent } = require('./core/views');
 const { SessionStatusBar } = require('./statusBar');
@@ -25,6 +25,8 @@ const SETTING_KEYS = new Set([
   'language',
   'contextWindowTokens',
   'creditPriceUsd',
+  'budget.dailyCredits',
+  'budget.sessionCredits',
   'tokenUnit',
   'importLegacySessions',
   'storage.mode',
@@ -59,7 +61,9 @@ function readSettings() {
     rawLanguage,
     contextWindowTokens: Number(c.get('contextWindowTokens', 1_000_000)) || 1_000_000,
     modelContextWindows: windows && typeof windows === 'object' ? /** @type {Record<string, number>} */ (windows) : {},
-    creditPriceUsd: Number(c.get('creditPriceUsd', 0)) || 0,
+    creditPriceUsd: Math.max(0, Number(c.get('creditPriceUsd', 0)) || 0),
+    dailyBudgetCredits: Math.max(0, Number(c.get('budget.dailyCredits', 0)) || 0),
+    sessionBudgetCredits: Math.max(0, Number(c.get('budget.sessionCredits', 0)) || 0),
     tokenUnit,
     importLegacySessions: c.get('importLegacySessions', true) !== false,
     defaultRange: String(c.get('defaultRange', 'cycle')),
@@ -107,7 +111,17 @@ class App {
     log.info(`Kiro data: sessions=${paths.sessionsDir} logs=${paths.logsDir}; storage=${settings.storageMode}`);
     this.ingestor = new Ingestor({ store, paths, log: (m) => log.warn(m) });
     this.statusBar = new SessionStatusBar();
-    this.chatOverlay = new ChatOverlayManager({ paths, log: (m) => log.warn(m) });
+    this.chatOverlay = new ChatOverlayManager({
+      paths,
+      log: (m) => log.warn(m),
+      onAction: (act) => this.handleOverlayAction(act),
+    });
+    /** @type {string | null} */
+    this.activeTabSessionId = null;
+    /** @type {string[]} */
+    this.openTabSessionIds = [];
+    /** @type {string | null} */
+    this.focusedOverlaySessionId = null;
     /** @type {string | null} */
     this.lastSelectedRange = null;
     /** @type {Promise<any> | null} */
@@ -118,13 +132,81 @@ class App {
     /** @type {NodeJS.Timeout | undefined} */
     this.timer = undefined;
     this.disposed = false;
+    this.syncTabFocus();
+  }
+
+  workspaceFolders() {
+    const folders = extractWorkspaceFolders(vscode.workspace.workspaceFolders);
+    this.ingestor.hintWorkspaces(folders);
+    return folders;
+  }
+
+  focusHint() {
+    return {
+      activeSessionId: this.activeTabSessionId || this.focusedOverlaySessionId || null,
+      openSessionIds: this.openTabSessionIds,
+    };
+  }
+
+  syncTabFocus() {
+    const resolved = resolveActiveTabSession(vscode.window.tabGroups, this.activeTabSessionId);
+    const prevKey = `${this.activeTabSessionId || ''}|${this.openTabSessionIds.join(',')}`;
+    this.activeTabSessionId = resolved.sessionId;
+    this.openTabSessionIds = resolved.openIds;
+    if (resolved.sessionId) this.focusedOverlaySessionId = null;
+    const nextKey = `${this.activeTabSessionId || ''}|${this.openTabSessionIds.join(',')}`;
+    return prevKey !== nextKey;
+  }
+
+  async onTabsChanged() {
+    if (this.disposed || this.store.closed) return;
+    if (!this.syncTabFocus()) return;
+    const data = this.updateStatusBar();
+    if (this.settings.chatOverlay) {
+      await this.chatOverlay.push(data, this.settings.lang);
+    }
+  }
+
+  /**
+   * Map a subagent session to its top-level parent: the chat webview also streams
+   * subagent updates, but the user is looking at the parent conversation.
+   * @param {string} id
+   */
+  rootSessionId(id) {
+    if (this.store.closed) return id;
+    let cur = id;
+    for (let i = 0; i < 8; i++) {
+      const s = this.store.getSession(cur) || (cur.startsWith('sess_') ? null : this.store.getSession(`sess_${cur}`));
+      if (!s || !s.parentSessionId || s.parentSessionId === s.id) return s ? s.id : cur;
+      cur = s.parentSessionId;
+    }
+    return cur;
+  }
+
+  /** @param {{ type: string, sessionId?: string }} act */
+  handleOverlayAction(act) {
+    if (this.disposed || !act) return;
+    if (act.type === 'openSession') {
+      const targetId = act.sessionId || this.activeTabSessionId || this.focusedOverlaySessionId || undefined;
+      void vscode.commands.executeCommand('toysForKiro.openDashboard', targetId ? { view: 'sessions', sessionId: targetId } : { view: 'sessions' });
+      return;
+    }
+    if (act.type === 'focusSession' && typeof act.sessionId === 'string' && act.sessionId) {
+      const rootId = this.rootSessionId(act.sessionId);
+      if (rootId === this.focusedOverlaySessionId) return;
+      this.focusedOverlaySessionId = rootId;
+      if (!this.activeTabSessionId && !this.store.closed) {
+        const data = this.updateStatusBar();
+        if (this.settings.chatOverlay) void this.chatOverlay.push(data, this.settings.lang);
+      }
+    }
   }
 
   start() {
+    this.workspaceFolders();
     this.ready = this.tick({ legacy: this.settings.importLegacySessions, force: true }).then(async () => {
       if (this.settings.chatOverlay && !this.disposed) {
-        const folders = (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath);
-        const data = buildStatusData(this.store, this.settings, folders);
+        const data = buildStatusData(this.store, this.settings, this.workspaceFolders(), Date.now(), process.platform, this.focusHint());
         await this.chatOverlay.setEnabled(true, data, this.settings.lang);
       }
     });
@@ -168,10 +250,12 @@ class App {
     if (this.running) return this.running;
     const p = (async () => {
       try {
+        this.workspaceFolders();
+        this.syncTabFocus();
         const now = Date.now();
         const quota = opts.force || now - this.lastQuotaAt >= QUOTA_INTERVAL_MS;
         if (quota) this.lastQuotaAt = now;
-        const r = await this.ingestor.run({ legacy: opts.legacy, quota });
+        const r = await this.ingestor.run({ legacy: opts.legacy, quota, force: opts.force });
         if (this.settings.retentionDays > 0 && (opts.force || now - this.lastPruneAt >= PRUNE_INTERVAL_MS)) {
           this.lastPruneAt = now;
           if (this.ingestor.prune(this.settings.retentionDays, now) > 0) r.changed = true;
@@ -206,8 +290,7 @@ class App {
   }
 
   updateStatusBar() {
-    const folders = (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath);
-    const data = buildStatusData(this.store, this.settings, folders);
+    const data = buildStatusData(this.store, this.settings, this.workspaceFolders(), Date.now(), process.platform, this.focusHint());
     if (!this.settings.statusBarEnabled) {
       this.statusBar.hide();
       return data;
@@ -218,13 +301,12 @@ class App {
 
   /** @param {any} msg */
   buildPayload(msg) {
-    const workspaceFolders = (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath);
     return buildPayload(msg, {
       store: this.store,
       settings: this.settings,
       version: pkg.version,
       overlayStatus: this.chatOverlay.getStatus(),
-      workspaceFolders,
+      workspaceFolders: this.workspaceFolders(),
     });
   }
 
@@ -271,7 +353,7 @@ class App {
     }
     if (!chosen) return undefined;
 
-    const workspaceFolders = (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath);
+    const workspaceFolders = this.workspaceFolders();
     const out = buildExportContent(
       {
         target: chosen.id,
@@ -287,7 +369,9 @@ class App {
     const pad = (/** @type {number} */ n) => String(n).padStart(2, '0');
     const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
     const filename = `kiro-usage-${chosen.slug}-${stamp}.${out.ext}`;
-    const baseDir = workspaceFolders[0] || os.homedir();
+    const rawFolders = vscode.workspace.workspaceFolders || [];
+    const localFolder = rawFolders.find((f) => !f.uri?.scheme || f.uri.scheme === 'file');
+    const baseDir = localFolder?.uri?.fsPath || os.homedir();
     const uri = await vscode.window.showSaveDialog({
       defaultUri: vscode.Uri.file(path.join(baseDir, filename)),
       filters: out.ext === 'csv' ? { CSV: ['csv'] } : { JSON: ['json'] },
@@ -329,6 +413,7 @@ class App {
     this.store = store;
     this.ingestor.store = store;
     this.ingestor.logFiles = null;
+    this.ingestor.wslTargets = null;
     this.lastPruneAt = 0;
   }
 
@@ -513,7 +598,11 @@ function activate(context) {
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('toysForKiro')) void app.onSettingsChanged();
     }),
-    vscode.workspace.onDidChangeWorkspaceFolders(() => app.updateStatusBar()),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      void app.fullScan();
+    }),
+    ...(vscode.window.tabGroups?.onDidChangeTabs ? [vscode.window.tabGroups.onDidChangeTabs(() => void app.onTabsChanged())] : []),
+    ...(vscode.window.tabGroups?.onDidChangeTabGroups ? [vscode.window.tabGroups.onDidChangeTabGroups(() => void app.onTabsChanged())] : []),
     { dispose: () => app.dispose() },
   );
 

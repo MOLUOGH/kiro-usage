@@ -157,7 +157,7 @@ class SessionStatusBar {
   }
 
   /**
-   * @param {{ stats: ReturnType<typeof import('./core/analytics').buildSessionStats> | null, today?: { credits: number, requests: number }, cycleCredits?: number, quota: any, price: number, tokenUnit?: 'compact' | 'zh', storage?: string } | null} data
+   * @param {{ stats: ReturnType<typeof import('./core/analytics').buildSessionStats> | null, today?: { credits: number, requests: number }, cycleCredits?: number, quota: any, budget?: any, price: number, tokenUnit?: 'compact' | 'zh', storage?: string } | null} data
    * @param {'zh' | 'en'} [lang]
    * @param {'session' | 'today' | 'cycle'} [mode]
    * @param {'split' | 'compact'} [layout]
@@ -189,12 +189,24 @@ class SessionStatusBar {
     const money = (/** @type {number | null | undefined} */ n) => f.usd(n);
     const priceStr = f.unitPrice(price);
 
-    const warnBg =
+    const ctxSeverity =
       s && typeof s.context.pct === 'number' && s.context.pct >= 90
-        ? new vscode.ThemeColor('statusBarItem.errorBackground')
+        ? 2
         : s && typeof s.context.pct === 'number' && s.context.pct >= 75
+          ? 1
+          : 0;
+    const budgetLevel = data.budget?.level || 'ok';
+    const budgetSeverity = budgetLevel === 'over' ? 2 : budgetLevel === 'warn' ? 1 : 0;
+    /** @param {number} sev */
+    const bgFor = (sev) =>
+      sev >= 2
+        ? new vscode.ThemeColor('statusBarItem.errorBackground')
+        : sev >= 1
           ? new vscode.ThemeColor('statusBarItem.warningBackground')
           : undefined;
+    const warnBg = bgFor(ctxSeverity);
+    const budgetBg = bgFor(budgetSeverity);
+    const combinedBg = bgFor(Math.max(ctxSeverity, budgetSeverity));
 
     /** @returns {{ text: string, command: any }} */
     const resolveUsagePart = () => {
@@ -228,12 +240,24 @@ class SessionStatusBar {
     const footer = t('status.footer', { p: priceStr, storage: data.storage === 'memory' ? t('status.memory') : '' });
 
     const summaryLines = [];
+    if (data.budget?.session) {
+      const bs = data.budget.session;
+      const prefix = bs.state === 'over' ? '⚠ ' : bs.state === 'warn' ? '△ ' : '';
+      summaryLines.push(md(`${prefix}${t('budget.sessionStatus', { u: f.credits(bs.used), l: f.credits(bs.limit), p: f.pct(bs.pct, 0) })}`));
+    }
+    if (data.budget?.daily) {
+      const bd = data.budget.daily;
+      const prefix = bd.state === 'over' ? '⚠ ' : bd.state === 'warn' ? '△ ' : '';
+      summaryLines.push(md(`${prefix}${t('budget.dailyStatus', { u: f.credits(bd.used), l: f.credits(bd.limit), p: f.pct(bd.pct, 0) })}`));
+    }
     if (data.today && (s || mode === 'today' || data.today.requests > 0 || data.today.credits > 0)) {
       summaryLines.push(md(t('status.todayLine', { c: f.credits(data.today.credits), r: data.today.requests })));
     }
     if (quota && quota.used != null) {
       summaryLines.push(md(t('status.cycle', { u: f.credits(quota.used), l: f.credits(quota.limit), p: f.pct(quota.percent), d: f.billingDay(quota.resetAt) })));
     }
+
+    const envSuffix = s && s.env && s.env !== 'local' ? ` [${md(s.envLabel || s.env.toUpperCase())}]` : '';
 
     /** Append Context Window Breakdown section to `tip`. @param {vscode.MarkdownString} tip */
     const appendContextSection = (tip) => {
@@ -242,7 +266,7 @@ class SessionStatusBar {
       const winStr = `${tok(s.context.tokens)} / ${tok(s.context.window, 0)}`;
       const compactNote = s.compactions > 0 ? ` (${md(t('context.compactedCount', { n: s.compactions }))})` : '';
       tip.appendMarkdown(`**${md(t('context.title'))}** — **${md(t('context.usedPct', { p: pctStr }))}**  \`≈ ${winStr}\`${compactNote}\n\n`);
-      tip.appendMarkdown(`${md(s.title || s.id)}\n\n`);
+      tip.appendMarkdown(`${md(s.title || s.id)}${envSuffix}\n\n`);
       const bd = s.context.breakdown;
       if (bd && bd.categories.length) {
         const barUri = buildContextBarSvg(bd.categories, s.context.window);
@@ -273,7 +297,7 @@ class SessionStatusBar {
         return;
       }
       if (withTitle) {
-        tip.appendMarkdown(`**${md(t('status.statsTitle'))}**\n\n${md(s.title || s.id)}${s.modelId ? ` (${md(s.modelId)})` : ''}\n\n`);
+        tip.appendMarkdown(`**${md(t('status.statsTitle'))}**\n\n${md(s.title || s.id)}${s.modelId ? ` (${md(s.modelId)})` : ''}${envSuffix}\n\n`);
       } else {
         tip.appendMarkdown(`\n---\n\n**${md(t('status.statsTitle'))}**\n\n`);
       }
@@ -342,7 +366,7 @@ class SessionStatusBar {
       const spdPart = spdVal != null ? `${f.speed(spdVal)} | ` : '';
       item.text = s ? `$(pie-chart) ${ctxPart}${spdPart}${usagePart.text}` : `$(pie-chart) ${usagePart.text}`;
       item.command = usagePart.command;
-      item.backgroundColor = warnBg;
+      item.backgroundColor = combinedBg;
 
       const tip = new vscode.MarkdownString();
       tip.supportThemeIcons = true;
@@ -377,7 +401,7 @@ class SessionStatusBar {
     const spdVal = s.speed.latest ?? s.speed.avg;
     speedItem.text = spdVal != null ? `$(dashboard) ${f.speed(spdVal)} | ${usagePart.text}` : `$(dashboard) ${usagePart.text}`;
     speedItem.command = usagePart.command;
-    speedItem.backgroundColor = undefined;
+    speedItem.backgroundColor = budgetBg;
     const spdTip = new vscode.MarkdownString();
     spdTip.supportThemeIcons = true;
     spdTip.isTrusted = { enabledCommands: ENABLED_COMMANDS };

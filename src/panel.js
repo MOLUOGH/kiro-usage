@@ -20,6 +20,13 @@ class DashboardPanel {
    */
   static show(context, host, opts = {}) {
     if (DashboardPanel.current) {
+      if (opts.view || opts.range || opts.sessionId) {
+        DashboardPanel.current.initial = {
+          view: opts.view ?? DashboardPanel.current.activeView,
+          range: opts.range ?? DashboardPanel.current.activeRange,
+          sessionId: opts.sessionId ?? null,
+        };
+      }
       DashboardPanel.current.panel.reveal();
       if (opts.view || opts.range || opts.sessionId) {
         DashboardPanel.current.post({

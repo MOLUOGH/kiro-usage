@@ -6,9 +6,13 @@ const path = require('path');
 const { parseSession, PARSER_VERSION } = require('./sessionParser');
 const { findLogFiles, readNewLines, parseAttemptLine, parseUsageLimitsLine, readdirSafe } = require('./logParser');
 const { parseLegacy, legacySignature } = require('./legacyParser');
-const { readUsageState, fromUsageState, fromUsageLimitsOutput, mergeQuota } = require('./quota');
+const { readUsageState, readRecentWslDistros, fromUsageState, fromUsageLimitsOutput, mergeQuota } = require('./quota');
+const { extractWslDistro } = require('./paths');
 
 const LOG_LIST_TTL_MS = 60_000;
+const WSL_DISCOVERY_TTL_MS = 120_000;
+const WSL_SCAN_INTERVAL_MS = 15_000;
+const WSL_IO_TIMEOUT_MS = 800;
 const pause = () => new Promise((r) => setImmediate(r));
 
 /** @param {string} p */
@@ -30,12 +34,50 @@ async function readSafe(p) {
 }
 
 /**
- * Incrementally copies Kiro's local data into the Store. All file IO is async and
- * the loop yields between files, because the extension host is shared with Kiro's agent.
+ * Guard potentially slow UNC directory reads with a short timeout so an inactive
+ * WSL instance never stalls background scanning.
+ * @template T
+ * @param {Promise<T>} p
+ * @param {T} fallback
+ * @param {number} [ms]
+ * @returns {Promise<T>}
+ */
+function withTimeout(p, fallback, ms = WSL_IO_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    let done = false;
+    const timer = setTimeout(() => {
+      if (!done) {
+        done = true;
+        resolve(fallback);
+      }
+    }, ms);
+    if (typeof timer.unref === 'function') timer.unref();
+    p.then(
+      (v) => {
+        if (!done) {
+          done = true;
+          clearTimeout(timer);
+          resolve(v);
+        }
+      },
+      () => {
+        if (!done) {
+          done = true;
+          clearTimeout(timer);
+          resolve(fallback);
+        }
+      },
+    );
+  });
+}
+
+/**
+ * Incrementally copies Kiro's local and WSL data into the Store. All file IO is async
+ * and the loop yields between files, because the extension host is shared with Kiro's agent.
  */
 class Ingestor {
   /**
-   * @param {{ store: import('./store').Store, paths: ReturnType<typeof import('./paths').resolveKiroPaths>, log?: (msg: string) => void }} deps
+   * @param {{ store: import('./store').Store, paths: ReturnType<typeof import('./paths').resolveKiroPaths> & { wslUncRoots?: string[] }, log?: (msg: string) => void }} deps
    */
   constructor({ store, paths, log }) {
     this.store = store;
@@ -44,6 +86,33 @@ class Ingestor {
     /** @type {Array<{ path: string, kind: 'agent' | 'client' }> | null} */
     this.logFiles = null;
     this.logFilesAt = 0;
+    /** @type {Array<{ distro: string, sessionsDir: string, logsDirs: string[] }> | null} */
+    this.wslTargets = null;
+    this.wslTargetsAt = 0;
+    /** @type {Set<string>} */
+    this.extraWslDistros = new Set();
+    this.lastWslScanAt = 0;
+  }
+
+  /**
+   * Register workspace folder strings (e.g. `vscode-remote://wsl+Ubuntu/...`) so any
+   * referenced WSL distro is discovered immediately without waiting for `state.vscdb`.
+   * @param {string[]} folders
+   */
+  hintWorkspaces(folders) {
+    if (!Array.isArray(folders)) return;
+    let added = false;
+    for (const f of folders) {
+      const d = extractWslDistro(f);
+      if (d && !this.extraWslDistros.has(d)) {
+        this.extraWslDistros.add(d);
+        added = true;
+      }
+    }
+    if (added) {
+      this.wslTargets = null;
+      this.logFiles = null;
+    }
   }
 
   checkParserVersion() {
@@ -53,20 +122,121 @@ class Ingestor {
     }
   }
 
-  async scanSessions() {
+  async resolveWslTargets() {
+    const now = Date.now();
+    if (this.wslTargets && now - this.wslTargetsAt <= WSL_DISCOVERY_TTL_MS) return this.wslTargets;
+    this.wslTargetsAt = now;
+
+    const uncRoots = Array.isArray(this.paths.wslUncRoots)
+      ? this.paths.wslUncRoots
+      : process.platform === 'win32'
+        ? ['\\\\wsl.localhost', '\\\\wsl$']
+        : [];
+    if (!uncRoots.length) {
+      this.wslTargets = [];
+      return this.wslTargets;
+    }
+
+    /** @type {Set<string>} */
+    const distros = new Set(this.extraWslDistros);
+    const saved = this.store.getKv('knownWslDistros');
+    if (Array.isArray(saved)) {
+      for (const d of saved) if (typeof d === 'string' && d) distros.add(d);
+    }
+    for (const d of readRecentWslDistros(this.paths.globalStateDb)) distros.add(d);
+
+    if (!distros.size) {
+      this.wslTargets = [];
+      return this.wslTargets;
+    }
+    const known = [...distros].slice(0, 16);
+    if (JSON.stringify(saved) !== JSON.stringify(known)) {
+      this.store.setKv('knownWslDistros', known);
+    }
+
+    // Touching `\\wsl.localhost\<distro>\...` boots a stopped WSL VM. Listing the
+    // share root only lists running distros, so scan known distros that are already
+    // running, plus distros the current window is attached to (running by definition).
+    /** @type {Map<string, string>} lower-case name -> actual share name */
+    const running = new Map();
+    let listed = false;
+    for (const unc of uncRoots) {
+      const entries = await withTimeout(readdirSafe(unc), null);
+      if (entries === null) continue;
+      listed = true;
+      for (const e of entries) running.set(e.name.toLowerCase(), e.name);
+    }
+    if (!listed && !this.extraWslDistros.size) {
+      this.wslTargets = [];
+      return this.wslTargets;
+    }
+    const attached = new Set([...this.extraWslDistros].map((d) => d.toLowerCase()));
+    /** @type {string[]} */
+    const nextKnown = [];
+    for (const d of known) {
+      const key = d.toLowerCase();
+      if (running.has(key)) nextKnown.push(/** @type {string} */ (running.get(key)));
+      else if (attached.has(key)) nextKnown.push(d);
+    }
+
+    /** @type {Array<{ distro: string, sessionsDir: string, logsDirs: string[] }>} */
+    const found = [];
+    /** @type {Set<string>} */
+    const seenSessions = new Set();
+
+    for (const distro of nextKnown) {
+      for (const unc of uncRoots) {
+        const distroRoot = path.join(unc, distro);
+        const homeRoot = path.join(distroRoot, 'home');
+        const users = await withTimeout(readdirSafe(homeRoot), []);
+        /** @type {string[]} */
+        const userHomes = users.filter((u) => u.isDirectory()).map((u) => path.join(homeRoot, u.name));
+        userHomes.push(path.join(distroRoot, 'root'));
+
+        let matchedRoot = false;
+        for (const uh of userHomes) {
+          const sDir = path.join(uh, '.kiro', 'sessions');
+          const st = await withTimeout(statSafe(sDir), null);
+          if (!st || !st.isDirectory()) continue;
+          const key = sDir.toLowerCase();
+          if (seenSessions.has(key)) continue;
+          seenSessions.add(key);
+          matchedRoot = true;
+          found.push({
+            distro,
+            sessionsDir: sDir,
+            logsDirs: [path.join(uh, '.kiro-server', 'data', 'logs'), path.join(uh, '.vscode-server', 'data', 'logs')],
+          });
+        }
+        if (matchedRoot) break; // do not duplicate `\\wsl.localhost` and `\\wsl$` for the same distro
+      }
+    }
+
+    this.wslTargets = found;
+    return found;
+  }
+
+  /**
+   * @param {string} sessionsDir
+   * @param {{ env: 'wsl', label: string } | null} envHint
+   */
+  async scanSessionDir(sessionsDir, envHint = null) {
     const { store } = this;
     let changed = 0;
-    for (const group of await readdirSafe(this.paths.sessionsDir)) {
+    const groups = envHint ? await withTimeout(readdirSafe(sessionsDir), []) : await readdirSafe(sessionsDir);
+    for (const group of groups) {
       if (!group.isDirectory()) continue;
-      const groupDir = path.join(this.paths.sessionsDir, group.name);
-      for (const e of await readdirSafe(groupDir)) {
+      const groupDir = path.join(sessionsDir, group.name);
+      const entries = envHint ? await withTimeout(readdirSafe(groupDir), []) : await readdirSafe(groupDir);
+      for (const e of entries) {
         if (!e.isDirectory() || !e.name.startsWith('sess_')) continue;
         const dir = path.join(groupDir, e.name);
         const msgPath = path.join(dir, 'messages.jsonl');
         const metaPath = path.join(dir, 'session.json');
-        const [ms, mt] = await Promise.all([statSafe(msgPath), statSafe(metaPath)]);
+        const statPair = Promise.all([statSafe(msgPath), statSafe(metaPath)]);
+        const [ms, mt] = envHint ? await withTimeout(statPair, [null, null]) : await statPair;
         if (!ms && !mt) continue;
-        const sig = `${PARSER_VERSION}:${ms?.size ?? -1}:${ms?.mtimeMs ?? 0}:${mt?.size ?? -1}:${mt?.mtimeMs ?? 0}`;
+        const sig = `${PARSER_VERSION}:${envHint?.label || ''}:${ms?.size ?? -1}:${ms?.mtimeMs ?? 0}:${mt?.size ?? -1}:${mt?.mtimeMs ?? 0}`;
         if (store.getFile(dir)?.sig === sig) continue;
 
         const [metaText, jsonl] = await Promise.all([readSafe(metaPath), readSafe(msgPath)]);
@@ -79,7 +249,7 @@ class Ingestor {
             metaOk = false; // being rewritten; retry next scan
           }
         }
-        const parsed = parseSession(meta, jsonl || '', { sessionId: e.name, mtimeMs: ms?.mtimeMs });
+        const parsed = parseSession(meta, jsonl || '', { sessionId: e.name, mtimeMs: ms?.mtimeMs, envHint });
         store.replaceSession(parsed.session, parsed.rows);
         if (metaOk) store.setFile(dir, 'session', sig, 0);
         changed++;
@@ -89,11 +259,32 @@ class Ingestor {
     return changed;
   }
 
+  /** @param {boolean} [force] */
+  async scanSessions(force = false) {
+    let changed = await this.scanSessionDir(this.paths.sessionsDir, null);
+    const now = Date.now();
+    if (!force && now - this.lastWslScanAt < WSL_SCAN_INTERVAL_MS) return changed;
+    this.lastWslScanAt = now;
+    const wslTargets = await this.resolveWslTargets();
+    for (const t of wslTargets) {
+      changed += await this.scanSessionDir(t.sessionsDir, { env: 'wsl', label: `WSL: ${t.distro}` });
+    }
+    return changed;
+  }
+
   async scanLogs() {
     const { store } = this;
     const now = Date.now();
     if (!this.logFiles || now - this.logFilesAt > LOG_LIST_TTL_MS) {
-      this.logFiles = await findLogFiles(this.paths.logsDir);
+      const files = await findLogFiles(this.paths.logsDir);
+      const wslTargets = await this.resolveWslTargets();
+      for (const t of wslTargets) {
+        for (const lDir of t.logsDirs) {
+          const extra = await withTimeout(findLogFiles(lDir), []);
+          files.push(...extra);
+        }
+      }
+      this.logFiles = files;
       this.logFilesAt = now;
     }
     let requests = 0;
@@ -101,7 +292,8 @@ class Ingestor {
     let latestClient = null;
     for (const f of this.logFiles) {
       const prevPos = store.getFile(f.path)?.pos ?? 0;
-      const res = await readNewLines(f.path, prevPos);
+      const reading = readNewLines(f.path, prevPos);
+      const res = f.path.startsWith('\\\\') ? await withTimeout(reading, null, 3000) : await reading;
       if (!res || res.pos === prevPos) continue;
       /** @type {import('./logParser').LogRequest[]} */
       const rows = [];
@@ -161,7 +353,7 @@ class Ingestor {
   }
 
   /**
-   * @param {{ legacy?: boolean, quota?: boolean }} [opts]
+   * @param {{ legacy?: boolean, quota?: boolean, force?: boolean }} [opts]
    */
   async run(opts = {}) {
     const result = { sessions: 0, requests: 0, legacy: 0, quota: false, changed: false };
@@ -175,7 +367,7 @@ class Ingestor {
       }
     };
     await step('sessions', async () => {
-      result.sessions = await this.scanSessions();
+      result.sessions = await this.scanSessions(!!opts.force);
     });
     await step('logs', async () => {
       const r = await this.scanLogs();

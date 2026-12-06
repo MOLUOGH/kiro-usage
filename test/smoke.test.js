@@ -293,7 +293,7 @@ test('extension activates with dual SVG status bar, subagent deduplication, and 
   assert.match(dom.root.innerHTML, /常规与显示/);
   assert.match(dom.root.innerHTML, /状态栏与聊天框/);
   assert.match(dom.root.innerHTML, /存储与维护/);
-  assert.match(dom.root.innerHTML, /v0\.5\.2/);
+  assert.match(dom.root.innerHTML, /v0\.5\.3/);
   click({ action: 'settings-cat', cat: 'status' });
   assert.match(dom.root.innerHTML, /实验性：聊天输入框内嵌指标/);
   assert.match(dom.root.innerHTML, /aria-checked="true"/);
@@ -320,6 +320,34 @@ test('extension activates with dual SVG status bar, subagent deduplication, and 
   assert.match(dom.root.innerHTML, /\$0\.046|\$0\.05/);
   assert.match(dom.root.innerHTML, /万/);
   assert.match(spdItem.tooltip.value, /\$0\\\.05\/credit/);
+
+  // Switching focused Kiro chat editor tabs (`kiro-session:/1/...`) updates the status bar immediately,
+  // and budget alert thresholds tint the speed/credits item without modal popups.
+  const tabSub = { input: { uri: 'kiro-session:/1/sess_sub' } };
+  const tabMain = { input: { uri: 'kiro-session:/1/sess_demo' } };
+  stub.tabGroups.all = [{ activeTab: tabSub, tabs: [tabMain, tabSub] }];
+  stub.tabGroups.activeTabGroup = stub.tabGroups.all[0];
+  await stub.fireTabsChanged();
+  assert.equal(ctxItem.text, '$(pie-chart) 1.2%');
+  assert.match(spdItem.text, /0\.20 cr$/);
+  // Clicking over to Kiro Usage in another editor group keeps tracking `sess_sub`.
+  stub.tabGroups.activeTabGroup = { activeTab: { input: {} }, tabs: [] };
+  await stub.fireTabsChanged();
+  assert.equal(ctxItem.text, '$(pie-chart) 1.2%');
+  // Switching back to `sess_demo` and setting a per-session budget threshold highlights `speedItem`.
+  stub.tabGroups.all = [{ activeTab: tabMain, tabs: [tabMain, tabSub] }];
+  stub.tabGroups.activeTabGroup = stub.tabGroups.all[0];
+  await stub.fireTabsChanged();
+  assert.equal(ctxItem.text, '$(pie-chart) 3.1%');
+  stub.config['budget.sessionCredits'] = 0.8;
+  stub.config['budget.dailyCredits'] = 1.0;
+  await api.app.onSettingsChanged();
+  assert.equal(spdItem.backgroundColor.id, 'statusBarItem.errorBackground');
+  assert.match(spdItem.tooltip.value, /单会话消耗/);
+  stub.config['budget.sessionCredits'] = 0;
+  stub.config['budget.dailyCredits'] = 0;
+  await api.app.onSettingsChanged();
+  assert.equal(spdItem.backgroundColor, undefined);
 
   // Compact single-item status bar layout hides the second status bar item.
   stub.config['statusBar.layout'] = 'compact';
@@ -481,7 +509,7 @@ test('manifest metadata, command registrations, zero-session status bar modes, a
   assert.equal(pkg.name, 'toys-for-kiro', 'extension ID must stay stable for Open VSX upgrades');
   assert.equal(pkg.publisher, 'moluogh');
   assert.equal(pkg.displayName, 'Kiro Usage');
-  assert.equal(pkg.version, '0.5.2');
+  assert.equal(pkg.version, '0.5.3');
   assert.ok(pkg.description.length > 0 && pkg.description.length <= 200);
   assert.ok(pkg.description.startsWith('Credits, quota & context usage stats.'), 'sidebar ~38-char preview leads with core metrics');
   assert.ok(Array.isArray(pkg.keywords) && pkg.keywords.length >= 10 && pkg.keywords.length <= 30);
@@ -561,7 +589,7 @@ test('bilingual CHANGELOG, default-English README + README.zh-CN.md, packaging m
   for (let i = 0; i < changelogLines.length; i++) {
     if (changelogLines[i].startsWith('## ')) versionSections.push(i);
   }
-  assert.ok(versionSections.length >= 9, 'all historical version sections are preserved');
+  assert.ok(versionSections.length >= 10, 'all historical version sections are preserved');
   for (let s = 0; s < versionSections.length; s++) {
     const secStart = versionSections[s];
     const secEnd = s + 1 < versionSections.length ? versionSections[s + 1] : changelogLines.length;

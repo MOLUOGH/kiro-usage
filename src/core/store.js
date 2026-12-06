@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
   source TEXT NOT NULL,
+  env TEXT NOT NULL DEFAULT 'local',
+  env_label TEXT,
   title TEXT,
   workspaces TEXT,
   model_id TEXT,
@@ -82,6 +84,8 @@ CREATE INDEX IF NOT EXISTS idx_lr_ts ON log_requests(ts);
 
 /** @type {Array<[string, string]>} */
 const SESSION_MIGRATIONS = [
+  ['env', "TEXT NOT NULL DEFAULT 'local'"],
+  ['env_label', 'TEXT'],
   ['parent_session_id', 'TEXT'],
   ['created_reason', 'TEXT'],
   ['context_window', 'INTEGER'],
@@ -95,7 +99,7 @@ const SESSION_MIGRATIONS = [
 /** @type {Array<[string, string]>} */
 const REQUEST_MIGRATIONS = [['compacted', 'INTEGER NOT NULL DEFAULT 0']];
 
-const SESSION_COLS = `id, source, title, workspaces, model_id AS modelId, agent_mode AS agentMode,
+const SESSION_COLS = `id, source, env, env_label AS envLabel, title, workspaces, model_id AS modelId, agent_mode AS agentMode,
   parent_session_id AS parentSessionId, created_reason AS createdReason,
   created_at AS createdAt, updated_at AS updatedAt, status,
   credits_main AS creditsMain, credits_delegated AS creditsDelegated, credits_aux AS creditsAux,
@@ -142,6 +146,8 @@ function sessionFromRow(row) {
   if (!row) return null;
   return {
     ...row,
+    env: row.env || 'local',
+    envLabel: row.envLabel || null,
     workspaces: parseJsonCol(row.workspaces, []),
     contextBreakdown: parseJsonCol(row.contextBreakdown, null),
     toolStats: parseJsonCol(row.toolStats, []),
@@ -287,15 +293,17 @@ class Store {
   replaceSession(s, rows) {
     this.transaction(() => {
       this.prep(
-        `INSERT OR REPLACE INTO sessions (id, source, title, workspaces, model_id, agent_mode,
+        `INSERT OR REPLACE INTO sessions (id, source, env, env_label, title, workspaces, model_id, agent_mode,
           parent_session_id, created_reason, created_at, updated_at, status,
           credits_main, credits_delegated, credits_aux, context_pct, context_window,
           compactions, auto_approvals, turns, user_messages, tool_calls, tool_time_ms, turn_time_ms,
           context_breakdown, tool_stats, subagent_refs)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         s.id,
         s.source,
+        s.env || 'local',
+        b(s.envLabel),
         b(s.title),
         JSON.stringify(s.workspaces || []),
         b(s.modelId),

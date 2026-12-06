@@ -46,9 +46,9 @@ function makeComposerDom() {
         list[ev] = fn;
         listeners.set(el, list);
       },
-      trigger(ev) {
+      trigger(ev, eventObj) {
         const list = listeners.get(el);
-        if (list && list[ev]) list[ev]();
+        if (list && list[ev]) list[ev](eventObj);
       },
       getBoundingClientRect: () => ({ left: 120, top: 400, width: 24, height: 22 }),
       querySelector(sel) {
@@ -163,6 +163,8 @@ test('ChatOverlayManager injects into Kiro chat composer over simulated CDP and 
 
   const dom = makeComposerDom();
   const sandbox = vm.createContext(dom.win);
+  const attachedTargets = [];
+  const runtimeEnabled = new Set();
 
   class FakeWebSocket {
     constructor(url) {
@@ -183,12 +185,28 @@ test('ChatOverlayManager injects into Kiro chat composer over simulated CDP and 
       if (msg.method === 'Target.getTargets') {
         result = {
           targetInfos: [
-            { targetId: 't-own', url: 'vscode-webview://123/index.html?id=toysForKiro.dashboard' },
-            { targetId: 't-chat', url: 'vscode-webview://456/index.html?id=kiroAgent.chatView' },
+            { targetId: 't-own', url: 'vscode-webview://123/index.html?id=toysForKiro.dashboard&extensionId=moluogh.toys-for-kiro' },
+            { targetId: 't-other', url: 'vscode-webview://789/index.html?id=abc&extensionId=someone.other-ext' },
+            { targetId: 't-chat', url: 'vscode-webview://456/index.html?id=kiroAgent.chatView&extensionId=kiro.kiro-agent' },
           ],
         };
       } else if (msg.method === 'Target.attachToTarget') {
+        attachedTargets.push(msg.params.targetId);
         result = { sessionId: `sess-${msg.params.targetId}` };
+      } else if (msg.method === 'Runtime.enable') {
+        runtimeEnabled.add(msg.sessionId);
+        result = {};
+      } else if (msg.method === 'Runtime.addBinding') {
+        const bName = msg.params.name;
+        const sid = msg.sessionId;
+        sandbox[bName] = (payload) => {
+          // Real Chromium only emits Runtime.bindingCalled when Runtime.enable was called on this session!
+          if (!runtimeEnabled.has(sid)) return;
+          this.emit('message', {
+            data: JSON.stringify({ method: 'Runtime.bindingCalled', sessionId: sid, params: { name: bName, payload } }),
+          });
+        };
+        result = {};
       } else if (msg.method === 'Runtime.evaluate') {
         const val = vm.runInContext(msg.params.expression, sandbox);
         result = { result: { value: val } };
@@ -203,7 +221,16 @@ test('ChatOverlayManager injects into Kiro chat composer over simulated CDP and 
   const sampleData = {
     price: 0.04,
     tokenUnit: 'compact',
+    budget: {
+      level: 'warn',
+      session: { used: 17.5, limit: 20, pct: 87.5, state: 'warn' },
+      daily: null,
+    },
     stats: {
+      id: 'sess_main_1',
+      title: 'Main Session',
+      env: 'wsl',
+      envLabel: 'WSL: Ubuntu',
       turns: 2,
       requests: 3,
       toolCalls: 4,
@@ -230,7 +257,8 @@ test('ChatOverlayManager injects into Kiro chat composer over simulated CDP and 
     },
   };
 
-  const mgr = new ChatOverlayManager({ paths, WebSocket: FakeWebSocket });
+  const actions = [];
+  const mgr = new ChatOverlayManager({ paths, WebSocket: FakeWebSocket, onAction: (a) => actions.push(a) });
   assert.equal(mgr.getStatus(), 'disabled');
 
   // Without DevToolsActivePort -> writes argv.json and reports restart_required.
@@ -242,22 +270,37 @@ test('ChatOverlayManager injects into Kiro chat composer over simulated CDP and 
   fs.writeFileSync(path.join(paths.userDataDir, 'DevToolsActivePort'), '54321\n/devtools/browser/test-guid\n', 'utf8');
   await mgr.push(sampleData, 'zh');
   assert.equal(mgr.getStatus(), 'connected');
+  assert.deepEqual(attachedTargets, ['t-chat'], 'only Kiro chat webviews are attached, never other extensions');
 
   const pill = dom.doc.querySelector('.ku-composer-pill');
   assert.ok(pill, 'speed pill mounted inside .chat-input-bottom-row-left');
   assert.match(pill.innerHTML, /104 tok\/s/);
+  assert.equal(pill.classList.contains('warn'), true, 'budget warning tints composer pill');
 
-  // Hovering context ring renders Context Breakdown popover; hovering pill renders Speed & Throughput popover.
+  // Hovering context ring renders Context Breakdown popover with budget banner & WSL badge.
   dom.ctxWrap.trigger('mouseenter');
   const pop = dom.doc.getElementById('ku-composer-pop');
   assert.ok(pop && pop.classList.contains('open'));
   assert.match(pop.innerHTML, /上下文结构/);
+  assert.match(pop.innerHTML, /WSL: Ubuntu/);
+  assert.match(pop.innerHTML, /单会话消耗/);
   assert.match(pop.innerHTML, /Steering 规则/);
   assert.match(pop.innerHTML, /Explorer/);
 
   pill.trigger('mouseenter');
   assert.match(pop.innerHTML, /最近吞吐趋势/);
   assert.match(pop.innerHTML, /<svg/);
+
+  // Clicking the composer pill or the popover "open session" button emits openSession over CDP Runtime.bindingCalled.
+  pill.trigger('click');
+  assert.deepEqual(actions.at(-1), { type: 'openSession', sessionId: 'sess_main_1' });
+
+  pill.trigger('mouseenter');
+  const openBtn = { classList: { contains: (c) => c === 'ku-pop-open' } };
+  pop.trigger('click', { target: openBtn });
+  assert.equal(actions.length, 2);
+  assert.deepEqual(actions.at(-1), { type: 'openSession', sessionId: 'sess_main_1' });
+  assert.equal(pop.classList.contains('open'), false);
 
   // Disabling tears down injected DOM elements and cleans argv.json.
   await mgr.setEnabled(false);

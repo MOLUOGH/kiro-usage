@@ -2,7 +2,15 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { resolveKiroPaths, normalizeWorkspacePath, userDataDirFromGlobalStorage } = require('../src/core/paths');
+const {
+  resolveKiroPaths,
+  normalizeWorkspacePath,
+  parseRemoteWorkspace,
+  workspaceMatchKeys,
+  parseKiroSessionTabUri,
+  resolveActiveTabSession,
+  userDataDirFromGlobalStorage,
+} = require('../src/core/paths');
 const exp = require('../src/core/export');
 const a = require('../src/core/analytics');
 
@@ -45,6 +53,44 @@ test('normalizeWorkspacePath handles case sensitivity by OS and file:// URIs', (
   assert.notEqual(normalizeWorkspacePath('/home/alice/App', 'linux'), normalizeWorkspacePath('/home/alice/app', 'linux'));
   assert.equal(normalizeWorkspacePath('/home/alice/App/', 'linux'), '/home/alice/App');
   assert.equal(normalizeWorkspacePath('file:///home/alice/bad%ZZpath/', 'linux'), '/home/alice/bad%ZZpath');
+
+  // Remote & WSL workspace URIs normalize across vscode-remote://, \\wsl.localhost\, and inner POSIX paths.
+  assert.equal(normalizeWorkspacePath('vscode-remote://wsl+Ubuntu/home/alice/proj/', 'win32'), 'wsl://ubuntu/home/alice/proj');
+  assert.equal(normalizeWorkspacePath('\\\\wsl.localhost\\Ubuntu\\home\\alice\\proj\\', 'win32'), 'wsl://ubuntu/home/alice/proj');
+  assert.equal(normalizeWorkspacePath('\\\\wsl$\\Ubuntu\\home\\alice\\proj', 'win32'), 'wsl://ubuntu/home/alice/proj');
+  assert.deepEqual(workspaceMatchKeys('/home/alice/proj', 'win32', 'WSL: Ubuntu'), ['wsl://ubuntu/home/alice/proj', '/home/alice/proj']);
+  assert.equal(parseRemoteWorkspace('vscode-remote://ssh-remote+prod-box/srv/api')?.envLabel, 'SSH: prod-box');
+  assert.equal(parseRemoteWorkspace('vscode-remote://dev-container+7b22/workspaces/app')?.env, 'container');
+});
+
+test('parseKiroSessionTabUri and resolveActiveTabSession track focused and split chat tabs', () => {
+  assert.deepEqual(parseKiroSessionTabUri('kiro-session:/1/sess_abc-123'), { sessionId: 'sess_abc-123', location: 'local' });
+  assert.deepEqual(parseKiroSessionTabUri('kiro-session:/remote/sess_cloud_9'), { sessionId: 'sess_cloud_9', location: 'remote' });
+  assert.equal(parseKiroSessionTabUri('file:///d:/proj/a.js'), null);
+
+  const mkTab = (uri) => ({ input: { uri } });
+  const gChat = { activeTab: mkTab('kiro-session:/1/sess_two'), tabs: [mkTab('kiro-session:/1/sess_one'), mkTab('kiro-session:/1/sess_two')] };
+  const gChatB = { activeTab: mkTab('kiro-session:/1/sess_three'), tabs: [mkTab('kiro-session:/1/sess_three')] };
+  const gCode = { activeTab: mkTab('file:///d:/proj/index.js'), tabs: [mkTab('file:///d:/proj/index.js')] };
+
+  // When the chat group is active, picks its active chat tab; visible tabs come first in openIds.
+  const r1 = resolveActiveTabSession({ activeTabGroup: gChat, all: [gCode, gChat] }, null);
+  assert.equal(r1.sessionId, 'sess_two');
+  assert.deepEqual(r1.openIds, ['sess_two', 'sess_one']);
+
+  // Clicking over to a code group keeps the previously focused chat tab while it stays visible in a split.
+  const r2 = resolveActiveTabSession({ activeTabGroup: gCode, all: [gCode, gChat, gChatB] }, 'sess_three');
+  assert.equal(r2.sessionId, 'sess_three');
+
+  // If the previously focused chat tab was closed, falls back to the remaining visible chat tab.
+  const r3 = resolveActiveTabSession({ activeTabGroup: gCode, all: [gCode, gChat] }, 'sess_closed');
+  assert.equal(r3.sessionId, 'sess_two');
+
+  // A chat tab hidden behind a code tab in the same group never steals focus from the sidebar chat.
+  const gMixed = { activeTab: mkTab('file:///d:/proj/index.js'), tabs: [mkTab('kiro-session:/1/sess_old'), mkTab('file:///d:/proj/index.js')] };
+  const r4 = resolveActiveTabSession({ activeTabGroup: gMixed, all: [gMixed] }, 'sess_old');
+  assert.equal(r4.sessionId, null);
+  assert.deepEqual(r4.openIds, ['sess_old']);
 });
 
 test('CSV and export builders escape special characters and preserve totals', () => {

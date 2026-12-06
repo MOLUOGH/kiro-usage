@@ -101,21 +101,36 @@ async function readdirSafe(dir) {
 }
 
 /**
- * Candidate log files: logs/<launch>/window<N>/exthost/kiro.kiroAgent/{Kiro Logs.log, q-client.log}
+ * Candidate log files:
+ * - Local UI host:  logs/<launch>/window<N>/exthost[N]/kiro.kiroAgent/{Kiro Logs.log, q-client.log}
+ * - Remote/WSL host: logs/<launch>/(remote)exthost[N]/kiro.kiroAgent/{Kiro Logs.log, q-client.log}
  * @param {string} logsDir
  * @returns {Promise<Array<{ path: string, kind: 'agent' | 'client' }>>}
  */
 async function findLogFiles(logsDir) {
   /** @type {Array<{ path: string, kind: 'agent' | 'client' }>} */
   const out = [];
+  const pushPair = (/** @type {string} */ base) => {
+    out.push({ path: path.join(base, 'Kiro Logs.log'), kind: 'agent' });
+    out.push({ path: path.join(base, 'q-client.log'), kind: 'client' });
+  };
   for (const launch of await readdirSafe(logsDir)) {
     if (!launch.isDirectory()) continue;
     const launchDir = path.join(logsDir, launch.name);
-    for (const win of await readdirSafe(launchDir)) {
-      if (!win.isDirectory() || !/^window\d+$/.test(win.name)) continue;
-      const base = path.join(launchDir, win.name, 'exthost', 'kiro.kiroAgent');
-      out.push({ path: path.join(base, 'Kiro Logs.log'), kind: 'agent' });
-      out.push({ path: path.join(base, 'q-client.log'), kind: 'client' });
+    for (const child of await readdirSafe(launchDir)) {
+      if (!child.isDirectory()) continue;
+      if (/^window\d+$/.test(child.name)) {
+        const winDir = path.join(launchDir, child.name);
+        const subs = await readdirSafe(winDir);
+        const exthosts = subs.filter((e) => e.isDirectory() && /^(?:remote)?exthost\d*$/i.test(e.name));
+        if (exthosts.length) {
+          for (const eh of exthosts) pushPair(path.join(winDir, eh.name, 'kiro.kiroAgent'));
+        } else {
+          pushPair(path.join(winDir, 'exthost', 'kiro.kiroAgent'));
+        }
+      } else if (/^(?:remote)?exthost\d*$/i.test(child.name)) {
+        pushPair(path.join(launchDir, child.name, 'kiro.kiroAgent'));
+      }
     }
   }
   return out;

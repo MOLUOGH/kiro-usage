@@ -11,26 +11,41 @@ function createStub() {
   const statusItems = [];
   const panels = [];
   const config = {};
-  const listeners = { config: [] };
+  const listeners = { config: [], tabs: [] };
   const answers = [];
   const messages = [];
+  const tabGroups = {
+    activeTabGroup: { activeTab: null, tabs: [] },
+    all: [],
+    onDidChangeTabs: (fn) => {
+      listeners.tabs.push(fn);
+      return disposable();
+    },
+    onDidChangeTabGroups: (fn) => {
+      listeners.tabs.push(fn);
+      return disposable();
+    },
+  };
 
   class Uri {
-    constructor(fsPath) {
+    constructor(fsPath, scheme = 'file', raw = '') {
       this.fsPath = fsPath;
-      this.scheme = 'file';
+      this.scheme = scheme;
+      this._raw = raw;
     }
     static file(p) {
-      return new Uri(p);
+      return new Uri(p, 'file', '');
     }
     static parse(u) {
-      return new Uri(u);
+      const s = String(u || '');
+      const m = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(s);
+      return new Uri(s, m ? m[1].toLowerCase() : 'file', s);
     }
     static joinPath(base, ...parts) {
       return new Uri(path.join(base.fsPath, ...parts));
     }
     toString() {
-      return `file://${this.fsPath}`;
+      return this._raw || `file://${this.fsPath}`;
     }
   }
 
@@ -105,6 +120,7 @@ function createStub() {
         return item;
       },
       createWebviewPanel,
+      tabGroups,
       state: { focused: true },
       showErrorMessage: async (m) => {
         messages.push({ kind: 'error', text: m });
@@ -173,7 +189,22 @@ function createStub() {
       },
     },
   };
-  const stub = { vscode, commands, executed, statusItems, panels, config, answers, messages, copied: '', allowErrors: false };
+  const stub = {
+    vscode,
+    commands,
+    executed,
+    statusItems,
+    panels,
+    config,
+    answers,
+    messages,
+    tabGroups,
+    fireTabsChanged: async () => {
+      for (const fn of listeners.tabs) await fn({});
+    },
+    copied: '',
+    allowErrors: false,
+  };
   return stub;
 }
 

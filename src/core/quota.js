@@ -32,6 +32,8 @@ function s(v) {
   return typeof v === 'string' && v ? v : null;
 }
 
+const { extractWslDistro } = require('./paths');
+
 /**
  * Read Kiro's cached usage state (refreshed by Kiro every 5 minutes) from state.vscdb.
  * Read-only; returns null if the DB is missing or busy.
@@ -50,6 +52,44 @@ function readUsageState(dbPath) {
     return v && typeof v === 'object' ? v['kiro.resourceNotifications.usageState'] ?? null : null;
   } catch {
     return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/**
+ * Read recently opened WSL distro names from `state.vscdb` (`history.recentlyOpenedPathsList`)
+ * without spawning `wsl.exe` or touching network shares unnecessarily.
+ * @param {string} dbPath
+ * @returns {string[]}
+ */
+function readRecentWslDistros(dbPath) {
+  /** @type {any} */
+  let db = null;
+  try {
+    const { DatabaseSync } = require('node:sqlite');
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const row = db.prepare("SELECT value FROM ItemTable WHERE key = 'history.recentlyOpenedPathsList'").get();
+    if (!row || row.value == null) return [];
+    const raw = typeof row.value === 'string' ? row.value : Buffer.from(row.value).toString('utf8');
+    const parsed = JSON.parse(raw);
+    const entries = Array.isArray(parsed?.entries) ? parsed.entries : [];
+    /** @type {Set<string>} */
+    const distros = new Set();
+    for (const e of entries) {
+      const uri = e?.folderUri || e?.fileUri || e?.workspace?.configPath;
+      if (typeof uri === 'string') {
+        const d = extractWslDistro(uri);
+        if (d) distros.add(d);
+      }
+    }
+    return [...distros];
+  } catch {
+    return [];
   } finally {
     try {
       db?.close();
@@ -136,4 +176,4 @@ function mergeQuota(state, client) {
   };
 }
 
-module.exports = { readUsageState, fromUsageState, fromUsageLimitsOutput, mergeQuota };
+module.exports = { readUsageState, readRecentWslDistros, fromUsageState, fromUsageLimitsOutput, mergeQuota };

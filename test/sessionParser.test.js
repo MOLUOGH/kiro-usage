@@ -142,6 +142,15 @@ test('tracks context breakdown, compaction tombstones, subagents, MCP tools and 
   const { session, rows } = parseSession({ ...meta, parentSessionId: 'sess_root', createdReason: 'subagent' }, jsonl);
   assert.equal(session.parentSessionId, 'sess_root');
   assert.equal(session.createdReason, 'subagent');
+  assert.equal(session.env, 'local');
+
+  const { session: cloudSess } = parseSession({ ...meta, executionTarget: { kind: 'cloud-sandbox' } }, '');
+  assert.equal(cloudSess.env, 'cloud');
+  assert.equal(cloudSess.envLabel, 'Cloud');
+
+  const { session: sshSess } = parseSession({ ...meta, workspacePaths: ['vscode-remote://ssh-remote+devbox/home/me/app'] }, '');
+  assert.equal(sshSess.env, 'ssh');
+  assert.equal(sshSess.envLabel, 'SSH: devbox');
   assert.equal(session.compactions, 1);
   assert.equal(session.autoApprovals, 1);
   assert.deepEqual(session.subagentRefs, [{ id: 'sess_sub1', name: 'Code Researcher', status: 'success' }]);

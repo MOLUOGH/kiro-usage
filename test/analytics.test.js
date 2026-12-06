@@ -281,4 +281,14 @@ test('buildQuotaForecast estimates daily pace and end-of-cycle usage', () => {
   assert.equal(maxed.remainingCredits, 0);
   assert.equal(maxed.runsOutBeforeReset, false);
   assert.equal(a.buildQuotaForecast(null, cycle, now), null);
+
+  // Daily and per-session credit alert thresholds trigger warn at >=80% and over at >=100%.
+  assert.equal(a.evaluateBudget({ sessionCredits: 15, todayCredits: 30, sessionLimit: 0, dailyLimit: 0 }).level, 'ok');
+  const warnRes = a.evaluateBudget({ sessionCredits: 16.5, todayCredits: 10, sessionLimit: 20, dailyLimit: 50 });
+  assert.equal(warnRes.level, 'warn');
+  assert.equal(warnRes.session.state, 'warn');
+  assert.equal(warnRes.daily.state, 'ok');
+  const overRes = a.evaluateBudget({ sessionCredits: 12, todayCredits: 50, sessionLimit: 20, dailyLimit: 50 });
+  assert.equal(overRes.level, 'over');
+  assert.equal(overRes.daily.state, 'over');
 });

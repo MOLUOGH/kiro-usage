@@ -12,6 +12,8 @@
   "config.contextWindowTokens": "Context window used to turn the server's context-usage percentage into tokens. Kiro does not store model windows locally; the default is 1,000,000.",
   "config.modelContextWindows": "Per-model context windows, for example `{ \"claude-opus-5.5\": 1000000 }`.",
   "config.creditPriceUsd": "USD price per credit. `0` uses the overage rate from the quota API (currently $0.04).",
+  "config.budget.dailyCredits": "Optional daily credit warning threshold (`0` disables). Highlights the status bar and chat composer pill in amber at 80% and red at 100%.",
+  "config.budget.sessionCredits": "Optional per-session credit warning threshold (`0` disables, includes subagents). Highlights the status bar, chat composer pill, and session row at 80% and 100%.",
   "config.tokenUnit": "Number formatting style for token counts across the status bar and dashboard.",
   "config.tokenUnit.compact": "International compact units (K / M / B)",
   "config.tokenUnit.zh": "Chinese units (万 / 亿)",

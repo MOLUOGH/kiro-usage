@@ -876,6 +876,8 @@ function buildSessionStats(session, rows, { price, settings, childStats = [], cl
     id: session.id,
     title: session.title,
     source: session.source,
+    env: session.env || 'local',
+    envLabel: session.envLabel || null,
     workspace: session.workspaces?.[0] ?? null,
     modelId: lastModel,
     parentSessionId: session.parentSessionId || null,
@@ -943,6 +945,8 @@ function buildSessionList(sessions, rows, range) {
       id: s.id,
       title: s.title,
       source: s.source,
+      env: s.env || 'local',
+      envLabel: s.envLabel || null,
       workspace: s.workspaces?.[0] ?? null,
       modelId: s.modelId,
       parentSessionId: parentOf.get(s.id) || s.parentSessionId || null,
@@ -1002,6 +1006,30 @@ function buildQuotaForecast(quota, cycle, now) {
   return { dailyAvg, projected, remainingDays, remainingCredits, daysUntilLimit, runsOutBeforeReset };
 }
 
+/**
+ * Evaluate optional daily and single-session credit warning thresholds.
+ * `warn` triggers at >= 80% of a configured threshold; `over` triggers at >= 100%.
+ * @param {{ sessionCredits?: number | null, todayCredits?: number | null, sessionLimit?: number, dailyLimit?: number }} opts
+ */
+function evaluateBudget({ sessionCredits = 0, todayCredits = 0, sessionLimit = 0, dailyLimit = 0 } = {}) {
+  const rank = { ok: 0, warn: 1, over: 2 };
+  /** @param {number} used @param {number} limit */
+  const check = (used, limit) => {
+    if (!(typeof limit === 'number' && limit > 0)) return null;
+    const u = typeof used === 'number' && Number.isFinite(used) ? Math.max(0, used) : 0;
+    const pct = (u / limit) * 100;
+    const state = u >= limit - 1e-9 ? /** @type {const} */ ('over') : pct >= 80 - 1e-9 ? /** @type {const} */ ('warn') : /** @type {const} */ ('ok');
+    return { used: u, limit, pct, state };
+  };
+  const session = check(sessionCredits ?? 0, sessionLimit);
+  const daily = check(todayCredits ?? 0, dailyLimit);
+  /** @type {'ok' | 'warn' | 'over'} */
+  let level = 'ok';
+  if (session && rank[session.state] > rank[level]) level = session.state;
+  if (daily && rank[daily.state] > rank[level]) level = daily.state;
+  return { level, session, daily };
+}
+
 module.exports = {
   RANGE_KEYS,
   CONTEXT_CATEGORY_ORDER,
@@ -1024,6 +1052,7 @@ module.exports = {
   buildSessionList,
   buildDaily,
   buildQuotaForecast,
+  evaluateBudget,
   startOfDay,
   startOfWeek,
   startOfMonth,

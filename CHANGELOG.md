@@ -1,5 +1,19 @@
 # Changelog / 更新日志
 
+## 0.5.3
+
+### English
+
+- **Live chat tab focus tracking & click-to-open composer pill**: reads Kiro's `kiro-session:/` editor tabs via `vscode.window.tabGroups` so switching between visible chat tabs immediately updates the status bar and chat composer overlay without waiting for file writes (chat tabs hidden in the background never override the sidebar chat); left-clicking the composer `tok/s` pill or popover footer jumps straight to that session's detail card in Kiro Usage. The overlay now only attaches to Kiro's own webviews.
+- **WSL, Remote SSH, Dev Containers & Cloud session support**: normalizes `vscode-remote://` (`wsl+`, `ssh-remote+`, `dev-container+`) and `\\wsl.localhost\` workspace paths, discovers session and `.kiro-server` log directories of WSL distros that are already running on Windows (it never boots a stopped distro; scans are throttled and time-limited), recognizes `cloud-sandbox` execution targets, and displays environment badges (`WSL`, `SSH`, `Container`, `Cloud`) across the dashboard and exports.
+- **Daily & per-session credit burn alerts**: added optional `toysForKiro.budget.dailyCredits` and `toysForKiro.budget.sessionCredits` thresholds (configurable in the built-in Settings tab) that smoothly tint the chat composer pill, status bar, and session cards in amber at 80% and coral-red at 100% with zero modal popups, plus a live daily budget meter in Quota.
+
+### 简体中文
+
+- **聊天标签精准跟焦与输入框胶囊点击跳转**：监听 Kiro 的 `kiro-session:/` 聊天编辑器标签页，切换可见的对话标签时即刻同步更新状态栏与聊天框浮窗数据（藏在后台的旧标签不会抢走侧边栏聊天的焦点）；左键点击输入框旁的 `tok/s` 胶囊或浮窗底部按钮可直接跳转至用量面板中对应的会话详情卡片；聊天框注入只作用于 Kiro 自己的界面。
+- **WSL、Remote SSH、开发容器与云端会话全环境适配**：支持 `vscode-remote://`（`wsl+`、`ssh-remote+`、`dev-container+`）与 `\\wsl.localhost\` 远程工作区路径归一化匹配，在 Windows 上只采集已在运行的 WSL 发行版内的会话与 `.kiro-server` 日志（不会唤醒已停止的子系统，扫描带节流与超时保护），识别 `cloud-sandbox` 云端沙箱会话，并在面板与导出报表中展示环境来源标签。
+- **单日参考预算与单会话超支变色预警**：新增可选设置 `toysForKiro.budget.dailyCredits` 与 `toysForKiro.budget.sessionCredits`（可在内置设置页直接调整），达到阈值的 80% 与 100% 时自动将聊天框速率胶囊、状态栏与会话卡片变为琥珀色或暖红色提醒（无弹窗打扰），并在额度页展示今日预算进度条。
+
 ## 0.5.2
 
 ### English

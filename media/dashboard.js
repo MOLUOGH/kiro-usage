@@ -606,7 +606,11 @@
       (tt.legacyRequests ? t('overview.legacyNote', { n: tt.legacyRequests }) : '');
     const creditSub = esc(t('overview.creditSub', { usd: money(tt.usd), avg: cr(tt.avgCredits) }));
     const pTag = priceTag(d.meta.price);
-    const creditNote = tt.avgSpeed != null ? t('overview.speedNote', { s: speed(tt.avgSpeed), p: pTag }) : t('overview.priceNote', { p: pTag });
+    const dailyBd = d.budget && d.budget.daily;
+    const baseCreditNote = tt.avgSpeed != null ? t('overview.speedNote', { s: speed(tt.avgSpeed), p: pTag }) : t('overview.priceNote', { p: pTag });
+    const creditNote = dailyBd
+      ? `${t('budget.dailyStatus', { u: cr(dailyBd.used), l: cr(dailyBd.limit), p: pct(dailyBd.pct, 0) })} | ${baseCreditNote}`
+      : baseCreditNote;
     const toolsSection =
       d.topTools && d.topTools.length
         ? `<section class="panel"><div class="panel-head"><h2>${esc(t('tools.title'))}</h2></div>${renderToolsTable(d.topTools)}</section>`
@@ -648,6 +652,19 @@ ${card(t('overview.credits'), cr(tt.credits), creditSub, creditNote, spark(d.spa
 
   const legacyTag = () => `<span class="tag">${esc(t('common.legacy'))}</span>`;
   const subagentTag = () => `<span class="tag sub-tag">${esc(t('subagents.badge'))}</span>`;
+  /** @param {any} s */
+  function envTag(s) {
+    if (!s || !s.env || s.env === 'local') return '';
+    const short = t('env.' + s.env);
+    const tip = s.envLabel || short;
+    return `<span class="tag env-tag" title="${esc(tip)}">${esc(s.envLabel || short)}</span>`;
+  }
+  /** @param {string | undefined} level */
+  function budgetTag(level) {
+    if (level === 'over') return `<span class="tag bad-tag">${esc(t('budget.overTag'))}</span>`;
+    if (level === 'warn') return `<span class="tag compact-tag">${esc(t('budget.warnTag'))}</span>`;
+    return '';
+  }
 
   /** @param {any} r @param {number} idx */
   function buildDiagLine(r) {
@@ -874,11 +891,16 @@ ${stat(t('subagents.combinedCredits'), `${cr(st.combinedCredits)} <span class="m
       s.tools && s.tools.length
         ? `<div class="session-tools"><div class="tb-head"><span class="tb-title">${esc(t('tools.title'))}</span></div>${renderToolsTable(s.tools.slice(0, 6))}</div>`
         : '';
+    const sBudget = s.budget && s.budget.session;
+    const budgetBanner =
+      sBudget && sBudget.state !== 'ok'
+        ? `<div class="budget-banner ${esc(sBudget.state)}">${esc(t('budget.sessionStatus', { u: cr(sBudget.used), l: cr(sBudget.limit), p: pct(sBudget.pct, 0) }))}</div>`
+        : '';
     return `<section class="panel session-card"><div class="panel-head"><h2 class="ellipsis" title="${esc(title)}">${esc(title)}</h2>${
       legacy ? legacyTag() : ''
-    }${parentLink}<div class="grow"></div><span class="muted">${esc(s.modelId || '')}${s.modelId ? ' | ' : ''}${esc(mdhm(s.updatedAt))}</span><button class="icon-btn" data-action="close-session" title="${esc(t('common.close'))}" aria-label="${esc(t('common.close'))}">✕</button></div>${
+    }${envTag(s)}${parentLink}${budgetTag(sBudget?.state)}<div class="grow"></div><span class="muted">${esc(s.modelId || '')}${s.modelId ? ' | ' : ''}${esc(mdhm(s.updatedAt))}</span><button class="icon-btn" data-action="close-session" title="${esc(t('common.close'))}" aria-label="${esc(t('common.close'))}">✕</button></div>${
       s.workspace ? `<div class="muted small ellipsis" title="${esc(s.workspace)}">${esc(s.workspace)}</div>` : ''
-    }<div class="session-grid">${renderContextBox(s)}${renderSpeedBox(s)}</div>${renderSubagentsBox(s.subagents)}${toolsBlock}${
+    }${budgetBanner}<div class="session-grid">${renderContextBox(s)}${renderSpeedBox(s)}</div>${renderSubagentsBox(s.subagents)}${toolsBlock}${
       legacy ? `<div class="card-note">${esc(t('session.legacyNote'))}</div>` : ''
     }</section>`;
   }
@@ -892,7 +914,7 @@ ${stat(t('subagents.combinedCredits'), `${cr(st.combinedCredits)} <span class="m
     const filtered = d.rows.filter((/** @type {any} */ s) => {
       if (wsOnly && !s.inWorkspace) return false;
       if (!q) return true;
-      const hay = `${titleOf(s.id, s.title)} ${s.workspace || ''} ${s.modelId || ''}`.toLowerCase();
+      const hay = `${titleOf(s.id, s.title)} ${s.workspace || ''} ${s.modelId || ''} ${s.envLabel || ''} ${s.env || ''}`.toLowerCase();
       return hay.includes(q);
     });
     const wsToggle = d.hasWorkspace
@@ -907,9 +929,11 @@ ${stat(t('subagents.combinedCredits'), `${cr(st.combinedCredits)} <span class="m
         const title = titleOf(s.id, s.title);
         const badges =
           (s.source === 'legacy' ? legacyTag() : '') +
+          envTag(s) +
           (s.isSubagent ? subagentTag() : '') +
           (s.subagentCount > 0 ? `<span class="tag sub-tag">${esc(t('subagents.countTag', { n: s.subagentCount }))}</span>` : '') +
-          (s.compactions > 0 ? `<span class="tag compact-tag">${esc(t('requests.compacted'))} ${s.compactions}x</span>` : '');
+          (s.compactions > 0 ? `<span class="tag compact-tag">${esc(t('requests.compacted'))} ${s.compactions}x</span>` : '') +
+          budgetTag(s.budgetLevel);
         return `<tr class="clickable${d.selected && d.selected.id === s.id ? ' selected' : ''}" data-action="session" data-id="${esc(s.id)}">
 <td class="ellipsis" title="${esc(title)}">${esc(title)}${badges}</td>
 <td class="ellipsis muted" title="${esc(s.workspace || '')}">${esc(s.workspace ? s.workspace.split(/[\\/]/).pop() : '—')}</td>
@@ -981,9 +1005,12 @@ ${stat(t('subagents.combinedCredits'), `${cr(st.combinedCredits)} <span class="m
             : t('quota.projected', { p: cr(fc.projected) });
       paceCard = stat(t('quota.pace'), esc(t('quota.perDay', { c: cr(fc.dailyAvg) })), esc(paceSub));
     }
+    const dailyBd = d.budget && d.budget.daily;
+    const dailyMeterHtml = dailyBd ? meter(t('budget.dailyMeter'), dailyBd.used, dailyBd.limit) : '';
     return `<section class="panel">
 <div class="panel-head"><h2>${esc(q.plan || t('quota.plan'))}</h2><div class="grow"></div><span class="muted">${esc(t('quota.updated', { t: mdhm(q.updatedAt) }))}</span></div>
 ${meter(t('quota.cycle'), q.used, q.limit, reset)}
+${dailyMeterHtml}
 ${bonus}
 <div class="stats">
 ${stat(t('quota.overage'), esc(overage), ok(q.overageRate) ? esc(t('quota.overageRate', { r: q.overageRate })) : '')}
@@ -1114,6 +1141,18 @@ ${paceCard}
           ['today', t('settings.sbMode.today')],
           ['cycle', t('settings.sbMode.cycle')],
         ]),
+      },
+      {
+        cat: 'status',
+        title: t('settings.dailyBudget.title'),
+        desc: t('settings.dailyBudget.desc'),
+        control: settingNumber('budget.dailyCredits', c.dailyBudgetCredits ?? 0, 'step="1" min="0"'),
+      },
+      {
+        cat: 'status',
+        title: t('settings.sessionBudget.title'),
+        desc: t('settings.sessionBudget.desc'),
+        control: settingNumber('budget.sessionCredits', c.sessionBudgetCredits ?? 0, 'step="1" min="0"'),
       },
       {
         cat: 'status',
